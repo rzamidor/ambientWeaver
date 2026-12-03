@@ -354,10 +354,7 @@ fn set_track_fade_times(
     check_slot(slot)?;
     with_engine(&state, |engine| {
         engine
-            .set_track_fade_in_ms(slot, fade_in_ms)
-            .map_err(|err| err.to_string())?;
-        engine
-            .set_track_fade_out_ms(slot, fade_out_ms)
+            .set_track_fades(slot, fade_in_ms, fade_out_ms)
             .map_err(|err| err.to_string())
     })
 }

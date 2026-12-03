@@ -692,6 +692,12 @@ impl TrackParams {
         self.source_frames.load(Ordering::Relaxed)
     }
 
+    /// Length of the loaded clip in ms (0 while the lane is empty).
+    pub fn clip_ms(&self) -> f32 {
+        let rate = self.source_rate().max(1);
+        (self.source_frames() as f64 * 1_000.0 / f64::from(rate)) as f32
+    }
+
     /// Playhead in seconds of source material (for progress display and seeking).
     pub fn position_s(&self) -> f64 {
         let rate = self.source_rate().max(1) as f64;
@@ -934,6 +940,24 @@ pub struct MixerView {
     pub tracks: Vec<TrackView>,
 }
 
+/// Shrink a pair of clip fades that do not fit into `room_ms`, keeping their proportions.
+///
+/// Clip fades are positions in the clip: the fade-in rises from its start, the fade-out falls to
+/// its end. When the two add up to more than the clip they overlap, the clip never reaches full
+/// level (2 s in + 3 s out on a 1.7 s clip peaks at about −70 dB on the decibel curve), and the
+/// window's handles land on the wrong ends. Pairs that already fit are returned unchanged.
+pub fn fit_fades(fade_in_ms: f32, fade_out_ms: f32, room_ms: f32) -> (f32, f32) {
+    let fade_in_ms = fade_in_ms.max(0.0);
+    let fade_out_ms = fade_out_ms.max(0.0);
+    let room_ms = room_ms.max(0.0);
+    let total = fade_in_ms + fade_out_ms;
+    if total <= room_ms || total <= 0.0 {
+        return (fade_in_ms, fade_out_ms);
+    }
+    let scale = room_ms / total;
+    (fade_in_ms * scale, fade_out_ms * scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,5 +1083,19 @@ mod tests {
                 previous = value;
             }
         }
+    }
+
+    #[test]
+    fn fades_that_fit_are_left_alone() {
+        assert_eq!(fit_fades(2_000.0, 3_000.0, 60_000.0), (2_000.0, 3_000.0));
+        assert_eq!(fit_fades(2_000.0, 3_000.0, 5_000.0), (2_000.0, 3_000.0));
+        assert_eq!(fit_fades(0.0, 0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn fades_that_overlap_shrink_in_proportion() {
+        let (fade_in, fade_out) = fit_fades(2_000.0, 3_000.0, 1_000.0);
+        assert!((fade_in - 400.0).abs() < 0.01, "{fade_in}");
+        assert!((fade_out - 600.0).abs() < 0.01, "{fade_out}");
     }
 }

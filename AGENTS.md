@@ -83,7 +83,10 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     Marker fields and `curve_amount` are `serde(default)`, so older presets still load.
 16. **Clip fades are not triggered fades.** `fade_in_ms`/`fade_out_ms` are position-based clip fades
     applied on every pass (`Slot::clip_gain`); `fade_in`/`fade_out`/`crossfade` move the envelope over
-    the lane's duration and remain for agents (`trigger_fade`).
+    the lane's duration and remain for agents (`trigger_fade`). The two never overlap on a loaded
+    lane: `load_audio` fits them to the clip (`fit_clip_fades`: untouched defaults to half the clip,
+    chosen fades only as far as needed) and the setters clamp. Overlapping fades left a short clip
+    near −70 dB and drew the window's handles on the wrong ends.
 17. **A lane swap is one exchange at a block boundary.** `swap_tracks(a, b)` queues `Command::Swap`
     and the audio thread trades the two `Slot`s **and** their `TrackParams` (`ParamsSnapshot`), so
     the playing clip keeps its buffer, playhead, envelope and settings and the mix stays

@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::decode::{DecodeError, DecodedAudio, decode_file};
 use crate::state::{
-    DEFAULT_RAMP_MS, FadeCurve, MAX_SESSION_BYTES, MAX_TRACKS, MAX_TRANSITION_MS, MIN_CROSSFADE_MS,
-    MIN_GAIN_DB, MixerShared, MixerView,
+    DEFAULT_FADE_IN_MS, DEFAULT_FADE_OUT_MS, DEFAULT_RAMP_MS, FadeCurve, MAX_SESSION_BYTES,
+    MAX_TRACKS, MAX_TRANSITION_MS, MIN_CROSSFADE_MS, MIN_GAIN_DB, MixerShared, MixerView,
+    fit_fades,
 };
 
 /// Depth of the control→audio command ring.
@@ -596,6 +597,7 @@ impl Engine {
             .push(Command::Load { slot, audio })
             .map_err(|_| EngineError::CommandQueueFull)?;
         self.shared.track(slot).describe_loaded(sample_rate, frames);
+        self.fit_clip_fades(slot);
         // A fresh clip waits for its own play button. "Play all" already set every lane's flag, so
         // without this a file dropped on lane 2 starts itself just because lane 1 was playing.
         self.shared.track(slot).set_playing(false);
@@ -991,16 +993,62 @@ impl Engine {
         Ok(())
     }
 
+    /// Clip fade-in length. On a loaded lane it is clamped to what the fade-out leaves of the clip:
+    /// the two never overlap, the same rule the window's fade handles follow.
     pub fn set_track_fade_in_ms(&self, slot: usize, ms: f32) -> Result<(), EngineError> {
         check_slot(slot)?;
-        self.shared.track(slot).set_fade_in_ms(ms);
+        let params = self.shared.track(slot);
+        params.set_fade_in_ms(clamp_fade(ms, params.fade_out_ms(), params.clip_ms()));
         Ok(())
     }
 
+    /// Clip fade-out length, clamped like [`Engine::set_track_fade_in_ms`].
     pub fn set_track_fade_out_ms(&self, slot: usize, ms: f32) -> Result<(), EngineError> {
         check_slot(slot)?;
-        self.shared.track(slot).set_fade_out_ms(ms);
+        let params = self.shared.track(slot);
+        params.set_fade_out_ms(clamp_fade(ms, params.fade_in_ms(), params.clip_ms()));
         Ok(())
+    }
+
+    /// Set both clip fades at once, as the window does. On a loaded lane a pair that would overlap
+    /// is shrunk in proportion to fit the clip, rather than each being clamped against the other's
+    /// old value.
+    pub fn set_track_fades(
+        &self,
+        slot: usize,
+        fade_in_ms: f32,
+        fade_out_ms: f32,
+    ) -> Result<(), EngineError> {
+        check_slot(slot)?;
+        let params = self.shared.track(slot);
+        let clip_ms = params.clip_ms();
+        let (fade_in_ms, fade_out_ms) = if clip_ms > 0.0 {
+            fit_fades(fade_in_ms, fade_out_ms, clip_ms)
+        } else {
+            (fade_in_ms, fade_out_ms)
+        };
+        params.set_fade_in_ms(fade_in_ms);
+        params.set_fade_out_ms(fade_out_ms);
+        Ok(())
+    }
+
+    /// Make a freshly loaded clip's fades fit it.
+    ///
+    /// Untouched defaults (2 s in, 3 s out) on a clip shorter than both shrink to half the clip, so
+    /// most of it is heard at full level. Fades someone chose (a preset sets them before loading)
+    /// shrink only as far as they must to stop overlapping. Clips longer than their fades keep them.
+    fn fit_clip_fades(&self, slot: usize) {
+        let params = self.shared.track(slot);
+        let clip_ms = params.clip_ms();
+        let (fade_in, fade_out) = (params.fade_in_ms(), params.fade_out_ms());
+        if clip_ms <= 0.0 || fade_in + fade_out <= clip_ms {
+            return;
+        }
+        let defaults = fade_in == DEFAULT_FADE_IN_MS && fade_out == DEFAULT_FADE_OUT_MS;
+        let room = if defaults { clip_ms * 0.5 } else { clip_ms };
+        let (fade_in, fade_out) = fit_fades(fade_in, fade_out, room);
+        params.set_fade_in_ms(fade_in);
+        params.set_fade_out_ms(fade_out);
     }
 
     pub fn set_track_loop(&self, slot: usize, enabled: bool) -> Result<(), EngineError> {
@@ -1571,6 +1619,15 @@ fn warn_on(warnings: &mut Vec<String>, action: &str, slot: usize, result: Result
     if let Err(err) = result {
         warnings.push(format!("track {slot}: cannot {action}: {err}"));
     }
+}
+
+/// A clip fade, no longer than the clip minus the other fade. An empty lane has no clip to measure
+/// against, so the value passes through.
+fn clamp_fade(ms: f32, other_ms: f32, clip_ms: f32) -> f32 {
+    if clip_ms <= 0.0 {
+        return ms;
+    }
+    ms.min((clip_ms - other_ms).max(0.0))
 }
 
 fn check_slot(slot: usize) -> Result<(), EngineError> {
@@ -2762,6 +2819,7 @@ mod tests {
             !start_in.view().tracks[1].playing,
             "a freshly loaded lane is paused"
         );
+        let saved_fade_in = start_in.view().tracks[1].fade_in_ms;
         start_in.fade_in(1).expect("fade in");
         assert!(
             start_in.view().playing,
@@ -2772,7 +2830,7 @@ mod tests {
             "and it has to start the lane itself, or a paused lane fades into silence"
         );
         // The action must not rewrite the lane's saved fade time.
-        assert!((start_in.view().tracks[1].fade_in_ms - 2_000.0_f32).abs() < 0.01);
+        assert_eq!(start_in.view().tracks[1].fade_in_ms, saved_fade_in);
 
         let mut start_out = Engine::headless();
         start_out
@@ -3445,6 +3503,93 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mono clip of `seconds` at 48 kHz, as the window would load it.
+    fn clip(seconds: f64) -> TrackAudio {
+        TrackAudio {
+            samples: vec![QUIET; (seconds * f64::from(RATE)) as usize].into_boxed_slice(),
+            channels: 1,
+            sample_rate: RATE,
+            peaks: None,
+        }
+    }
+
+    fn fades(engine: &Engine, slot: usize) -> (f32, f32) {
+        let params = engine.shared.track(slot);
+        (params.fade_in_ms(), params.fade_out_ms())
+    }
+
+    #[test]
+    fn default_fades_on_a_short_clip_shrink_to_half_of_it() {
+        // 2 s in + 3 s out on a 1.66 s clip used to overlap: the clip never reached full level and
+        // the window drew the handles on the wrong ends.
+        let mut engine = Engine::headless();
+        engine.load_audio(0, clip(1.66)).unwrap();
+        let (fade_in, fade_out) = fades(&engine, 0);
+        assert!(
+            (fade_in + fade_out - 830.0).abs() < 1.0,
+            "{fade_in} + {fade_out}"
+        );
+        assert!(
+            (fade_in / fade_out - 2.0 / 3.0).abs() < 0.001,
+            "keeps the 2:3 shape"
+        );
+    }
+
+    #[test]
+    fn a_long_clip_keeps_the_default_fades() {
+        let mut engine = Engine::headless();
+        engine.load_audio(0, clip(5.0)).unwrap();
+        assert_eq!(fades(&engine, 0), (DEFAULT_FADE_IN_MS, DEFAULT_FADE_OUT_MS));
+        engine.load_audio(1, clip(30.0)).unwrap();
+        assert_eq!(fades(&engine, 1), (DEFAULT_FADE_IN_MS, DEFAULT_FADE_OUT_MS));
+    }
+
+    #[test]
+    fn chosen_fades_only_shrink_as_far_as_they_must() {
+        // A preset sets its fades before the clip arrives; they are kept when they fit…
+        let mut engine = Engine::headless();
+        engine.shared.track(0).set_fade_in_ms(400.0);
+        engine.shared.track(0).set_fade_out_ms(1_200.0);
+        engine.load_audio(0, clip(1.66)).unwrap();
+        assert_eq!(fades(&engine, 0), (400.0, 1_200.0));
+
+        // …and shrink to the whole clip, not half of it, when they do not.
+        engine.shared.track(1).set_fade_in_ms(1_000.0);
+        engine.shared.track(1).set_fade_out_ms(1_000.0);
+        engine.load_audio(1, clip(1.0)).unwrap();
+        let (fade_in, fade_out) = fades(&engine, 1);
+        assert!((fade_in - 500.0).abs() < 1.0 && (fade_out - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn setting_a_fade_never_overlaps_the_other_one() {
+        let mut engine = Engine::headless();
+        engine.load_audio(0, clip(2.0)).unwrap();
+        engine.set_track_fades(0, 500.0, 500.0).unwrap();
+        engine.set_track_fade_in_ms(0, 1_900.0).unwrap();
+        assert!(
+            (fades(&engine, 0).0 - 1_500.0).abs() < 1.0,
+            "clamped to what is left"
+        );
+        engine.set_track_fade_out_ms(0, 5_000.0).unwrap();
+        assert!(
+            (fades(&engine, 0).1 - 500.0).abs() < 1.0,
+            "no room left past the fade-in"
+        );
+
+        // Both at once fit as a pair instead of fighting each other's old value.
+        engine.set_track_fades(0, 3_000.0, 1_000.0).unwrap();
+        let (fade_in, fade_out) = fades(&engine, 0);
+        assert!((fade_in - 1_500.0).abs() < 1.0 && (fade_out - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn an_empty_lane_takes_fades_as_given() {
+        let engine = Engine::headless();
+        engine.set_track_fades(3, 2_500.0, 4_000.0).unwrap();
+        assert_eq!(fades(&engine, 3), (2_500.0, 4_000.0));
     }
 
     #[test]

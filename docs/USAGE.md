@@ -51,7 +51,9 @@ and a playhead.
 
 - **Fade in / out** — drag the dots at either end of the waveform, or type exact durations in the two
   fields beside them. The fade times are properties of the clip: they are heard on every pass, loop
-  or not. A fade may not exceed the clip, and `fade in + fade out` may not exceed its length.
+  or not. A fade may not exceed the clip, and `fade in + fade out` may not exceed its length. A clip
+  shorter than the default 2 s + 3 s gets its fades scaled down to half its length when it loads, so
+  short sounds play at full level instead of fading in and out at once.
 - **Seek** — click or drag anywhere on the waveform, or type a position as `min:ss` (`1:30`,
   `1:02:03`, or plain seconds) in the field next to the lane name.
 - **Time under the pointer** — rest the pointer on a waveform and a small `min:ss` box follows it, so
