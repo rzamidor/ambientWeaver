@@ -473,11 +473,8 @@ impl Engine {
         }
 
         if let Some(snapshot) = rebuild {
-            for slot in 0..MAX_TRACKS {
-                if self.lanes[slot]
-                    .as_ref()
-                    .is_some_and(|lane| lane.file.is_none())
-                {
+            for (slot, lane) in self.lanes.iter().enumerate() {
+                if lane.as_ref().is_some_and(|lane| lane.file.is_none()) {
                     warnings.push(format!(
                         "track {slot} had no file and could not be restored"
                     ));
