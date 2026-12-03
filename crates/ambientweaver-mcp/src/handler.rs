@@ -229,6 +229,7 @@ pub fn serve<R: BufRead, W: Write>(
     mut writer: W,
 ) -> std::io::Result<()> {
     let mut message = Vec::new();
+    let mut first = true;
     loop {
         if read_message(&mut reader, &mut message)? == 0 {
             return Ok(());
@@ -237,12 +238,39 @@ pub fn serve<R: BufRead, W: Write>(
         if line.trim().is_empty() {
             continue;
         }
+        // This port is newline-delimited JSON-RPC, never HTTP. A client configured with a *URL*
+        // (Streamable HTTP / SSE) opens with a request line, which used to come back as a bare
+        // `-32700 parse error` — true, and useless to whoever had to act on it. Say what the port
+        // is for instead: in the log, because that is what the app's owner can read, and in plain
+        // text, because whoever is holding curl or netcat sees it there.
+        if first && looks_like_http(&line) {
+            let hint = "ambientWeaver speaks MCP over newline-delimited JSON-RPC on this port, not \
+                        HTTP. Point the MCP client at the ambientweaver-mcp executable (stdio \
+                        transport) instead of at a URL — see docs/MCP.md.";
+            eprintln!("ambientweaver-mcp: a client spoke HTTP to the JSON-RPC listener. {hint}");
+            writer.write_all(format!("error: {hint}\n").as_bytes())?;
+            writer.flush()?;
+            return Ok(());
+        }
+        first = false;
         if let Some(reply) = handler.handle_line(&line) {
             writer.write_all(reply.as_bytes())?;
             writer.write_all(b"\n")?;
             writer.flush()?;
         }
     }
+}
+
+/// Whether a first message is the opening line of an HTTP request.
+///
+/// Kept deliberately narrow: a method word followed by a space, which no JSON-RPC message can start
+/// with. `GETTING somewhere` and `{"GET": 1}` are not HTTP, and must still reach the handler.
+fn looks_like_http(line: &str) -> bool {
+    const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    METHODS.iter().any(|method| {
+        line.strip_prefix(method)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
 }
 
 /// Read one newline-terminated message into `message`, refusing anything over
@@ -431,6 +459,42 @@ mod tests {
         let error = serve(&mut handler, oversized.as_slice(), Vec::new())
             .expect_err("an oversized message must be rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_http_client_is_told_what_the_port_is_for() {
+        // What a client configured with `http://127.0.0.1:7654` sends. It used to come back as
+        // `-32700 parse error`, which is accurate and tells nobody what to do about it.
+        let mut handler = handler(FakeMixer::with_track(0));
+        let mut output: Vec<u8> = Vec::new();
+        serve(
+            &mut handler,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:7654\r\n\r\n".as_slice(),
+            &mut output,
+        )
+        .expect("serve");
+
+        let reply = String::from_utf8(output).expect("utf8");
+        assert!(reply.contains("not HTTP"), "{reply}");
+        assert!(reply.contains("ambientweaver-mcp"), "{reply}");
+        assert!(
+            !reply.contains("-32700"),
+            "a hint replaces the parse error: {reply}"
+        );
+    }
+
+    #[test]
+    fn only_an_http_request_line_is_treated_as_http() {
+        assert!(looks_like_http("GET / HTTP/1.1\r"));
+        assert!(looks_like_http("POST /mcp HTTP/1.1\r"));
+        assert!(looks_like_http("OPTIONS * HTTP/1.1\r"));
+        // A method name inside JSON, or a word that merely starts with one, is still JSON-RPC.
+        assert!(!looks_like_http(
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        ));
+        assert!(!looks_like_http("GETTING somewhere"));
+        assert!(!looks_like_http(r#"{"GET": 1}"#));
+        assert!(!looks_like_http(""));
     }
 
     #[test]

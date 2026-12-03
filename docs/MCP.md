@@ -5,33 +5,97 @@ drive one mixer: whatever the agent sets, the window shows, and vice versa. Ther
 process to keep in sync.
 
 ```
-MCP client (Claude Desktop, …)  ──stdio──▶  ambientweaver-mcp  ──socket──▶  app ──▶  engine
+MCP client (Claude Desktop, …)  ──stdio──▶  ambientweaver-mcp  ──socket/TCP──▶  app ──▶  engine
 ```
 
 - [`ambientweaver-mcp`](../crates/ambientweaver-mcp) is a **stdio ⇄ socket bridge** and nothing else.
 - The **app** serves the protocol and implements every call against its engine.
 
-## Connecting
+> ### Not HTTP
+> The port the app listens on speaks **newline-delimited JSON-RPC**, never HTTP, SSE or
+> Streamable-HTTP. An MCP client configured with a **URL** (`http://127.0.0.1:7654`) cannot work and
+> will report something like `{"code":-32700,"message":"parse error: expected value at line 1
+> column 1"}` — that is the app answering an HTTP request line it cannot parse. Point the client at
+> the **`ambientweaver-mcp` executable** (stdio transport) instead, never at an address.
 
-1. Start the app. It listens on a user-private Unix socket:
-   `$XDG_RUNTIME_DIR/ambientweaver-mcp-<uid>.sock`.
-2. Point an MCP client at the bridge binary.
+## The lazy way: five minutes, copy and paste
+
+You need three things: the app running, the bridge executable, and one JSON snippet in your client.
+
+**1. Start the app.** Keep it open while the agent is connected — the listener only exists while it
+runs. The header shows one line beside the output device: `listening on …` means the agent side is
+alive; anything else says why not (and is worth reading before you debug the client).
+
+**2. Find the bridge.**
+
+| You installed… | The bridge is… |
+|---|---|
+| the Windows portable zip | `ambientweaver-mcp.exe`, beside `ambientWeaver.exe` |
+| a Linux release (tarball / `dist/<version>/`) | `ambientweaver-mcp`, beside the AppImage |
+| from source | `target/release/ambientweaver-mcp` (`cargo build --release -p ambientweaver-mcp`) |
+
+Unzip or copy it somewhere permanent first — a client that cannot find the file will show you no
+tools and no error worth the name.
+
+**3. Paste this into your client's MCP config**, with the real path and **double backslashes** on
+Windows:
 
 ```json
 {
   "mcpServers": {
-    "ambientweaver": { "command": "/absolute/path/to/ambientweaver-mcp" }
+    "ambientweaver": {
+      "command": "C:\\Users\\you\\ambientWeaver\\ambientweaver-mcp.exe"
+    }
   }
 }
 ```
 
-Installed from a release tarball, the bridge sits next to the AppImage; built from source it is
-`target/release/ambientweaver-mcp` (`cargo build --release -p ambientweaver-mcp --bin ambientweaver-mcp`).
+```json
+{
+  "mcpServers": {
+    "ambientweaver": {
+      "command": "/home/you/ambientWeaver/ambientweaver-mcp"
+    }
+  }
+}
+```
 
-If the app is running somewhere unusual, tell the bridge where the socket is:
+Claude Desktop keeps that file at `%APPDATA%\Claude\claude_desktop_config.json` on Windows and
+`~/.config/Claude/claude_desktop_config.json` on Linux (macOS:
+`~/Library/Application Support/Claude/`); other clients call it `mcp.json`, `cline_mcp_settings.json`
+or have a "MCP servers" panel — the JSON shape is the same everywhere. If your client offers only a
+**URL** field, it cannot use ambientWeaver at all: it needs to launch a command.
+
+**4. Restart the client** (most read the config only at startup) and ask it something:
+*"list the ambientWeaver tracks"*.
+
+**5. It works if** the agent can see tools named `list_tracks`, `load_file`, `set_track_gain`… and
+`list_tracks` answers with sixteen lanes. If it shows no tools, see below.
+
+Nothing else to install: no port to forward, no server to start by hand, no credentials.
+
+## If it does not work
+
+| What you see | What it means |
+|---|---|
+| `-32700 parse error`, `expected value at line 1 column 1` | The client spoke **HTTP** to the JSON-RPC port. Use the executable, not a URL (see *Not HTTP* above). The app log now says so too |
+| `cannot reach ambientWeaver at …` from the bridge | The app is not running, or it is not listening — read the listener line in the header |
+| Client shows **no tools at all** | Wrong path to the bridge, unzipped into a temp folder, or the client was not restarted |
+| Windows: "Windows protected your PC" | The build is unsigned: *More info → Run anyway* |
+| Agent says the file is outside the allowed roots | It may only load under your home directory; see *Path policy* below |
+| Agent connects but the mix does not change | `set_output`/`load_file` act on lane **indices** from `list_tracks`; a paused lane stays paused by design |
+
+## Connecting (the details)
+
+1. Start the app. Linux: a user-private Unix socket at
+   `$XDG_RUNTIME_DIR/ambientweaver-mcp-<uid>.sock`. Windows: loopback TCP on `127.0.0.1:7654`.
+2. Launch the bridge from your client (the JSON above). The bridge dials the app for you.
+
+If the app runs somewhere unusual, tell the bridge where to look:
 
 ```sh
-ambientweaver-mcp --socket /path/to/ambientweaver-mcp-1000.sock
+ambientweaver-mcp --socket /path/to/ambientweaver-mcp-1000.sock   # Linux
+ambientweaver-mcp --tcp 127.0.0.1:7654                            # Windows
 ambientweaver-mcp --help
 ```
 
@@ -96,7 +160,8 @@ The listener is a local bridge with no authentication, so it is fenced instead:
 - a message over 1 MiB is refused rather than buffered, so a client that never sends a newline cannot
   grow memory;
 - on Windows there is no Unix socket, so it binds loopback TCP only, and an address such as
-  `0.0.0.0` is refused — nothing authenticates it.
+  `0.0.0.0` is refused — nothing authenticates it. HTTP is not implemented on that port either, and a
+  client that opens with an HTTP request line is told exactly that instead of being parsed as JSON.
 
 ## A session, start to finish
 

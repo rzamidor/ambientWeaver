@@ -277,6 +277,11 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
 - Keep the hardening: `MAX_MCP_CLIENTS` concurrent clients, a 1 MiB per-message cap in `serve`
   (`read_message` uses `fill_buf`/`consume`, so an unterminated message is refused rather than
   buffered), and a fatal chmod — no 0600 socket, no listener.
+- `serve` answers a connection whose **first line is an HTTP request** with a plain-text hint and
+  closes, instead of the `-32700` parse error it used to send: a client configured with a URL is a
+  configuration mistake the app can name, and the log line is what the app's owner can read. The sniff
+  (`looks_like_http`) is narrow on purpose — a method word followed by a space, so `{"GET": 1}` and
+  `GETTING somewhere` still reach the handler.
 - `run()` prints startup markers (`audio engine ready`, `window ready`, `webview Started/Finished`
   with the page URL), so a launch that stalls or loads the wrong URL is attributable without a
   debugger. `AppState` keeps one sentence about the listener and reports it in `audio_status`; the
