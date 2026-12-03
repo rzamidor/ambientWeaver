@@ -1,6 +1,6 @@
 {
   "name": "ambientweaver",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "ambientWeaver \u2014 non-destructive ambiance mixer",
   "type": "module",
   "scripts": {

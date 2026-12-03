@@ -166,7 +166,7 @@ bug report.
 builds both platforms and drafts a GitHub release:
 
 ```sh
-git tag v0.7.2 && git push origin v0.7.2
+git tag v0.7.3 && git push origin v0.7.3
 ```
 
 - Linux bundles are built on **ubuntu-24.04**, which is the *oldest* runner that can compile them:

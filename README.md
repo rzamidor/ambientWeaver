@@ -5,7 +5,7 @@ and let them hand over to each other without a seam — rain into a fireplace, a
 Rust audio engine, Tauri v2 window, everything local: no accounts, no cloud, no upload.
 
 > Status: beta. The engine and the window are feature complete and run on Linux; the Windows build is
-> wired up in CI but not yet verified on hardware. Version 0.7.2.
+> wired up in CI but not yet verified on hardware. Version 0.7.3.
 
 ## What it does
 
@@ -34,9 +34,9 @@ Take the build for your platform from the release assets — Linux gets an AppIm
 yourself ([`docs/BUILDING.md`](docs/BUILDING.md)).
 
 ```sh
-chmod +x ambientWeaver_0.7.2_amd64.AppImage && ./ambientWeaver_0.7.2_amd64.AppImage
-sudo apt install ./ambientWeaver_0.7.2_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./ambientWeaver-0.7.2-1.x86_64.rpm  # Fedora
+chmod +x ambientWeaver_0.7.3_amd64.AppImage && ./ambientWeaver_0.7.3_amd64.AppImage
+sudo apt install ./ambientWeaver_0.7.3_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./ambientWeaver-0.7.3-1.x86_64.rpm  # Fedora
 ```
 
 Needs an audio output (PipeWire, PulseAudio or ALSA). The window shows its version in the header —

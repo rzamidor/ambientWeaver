@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ambientweaver"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ambientweaver-audio",
  "ambientweaver-mcp",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "ambientweaver-audio"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "cpal",
  "pipewire",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "ambientweaver-mcp"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "ambientweaver-audio",
  "serde",

@@ -404,6 +404,6 @@ The published history is **one squashed commit per release**, chosen before the 
 history (including the pre-rename `veil-*` crates) is deliberately not published. `dist/` is
 gitignored and release binaries travel through GitHub Releases, never the repo.
 `.github/workflows/release.yml` only runs on a `v*` tag, so the tag push
-(`git push origin main v0.7.2`) is what builds the Linux bundles and the Windows zip/installers; the
+(`git push origin main v0.7.3`) is what builds the Linux bundles and the Windows zip/installers; the
 workflow tests and lints before it builds, and drafts — never publishes — a release.
 

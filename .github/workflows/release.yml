@@ -1,6 +1,6 @@
 # Build the release bundles on every platform we ship, and attach them to a draft release.
 #
-#   git tag v0.7.2 && git push origin v0.7.2      → draft release with every artifact
+#   git tag v0.7.3 && git push origin v0.7.3      → draft release with every artifact
 #
 # A re-run of an existing run reuses the workflow file from *that* run's commit, so a fix to this
 # file only takes effect once the tag points at a commit that contains it.
