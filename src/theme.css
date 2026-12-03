@@ -145,7 +145,8 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: Inter, system-ui, sans-serif;
+  /* Open Sans ships with the app (see +layout.svelte); the rest only covers a broken bundle. */
+  font-family: "Open Sans Variable", "Open Sans", system-ui, sans-serif;
 }
 
 /*
