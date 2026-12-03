@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use ambientweaver_audio::{DeviceInfo, FadeCurve, MixerView};
+use ambientweaver_audio::{DeviceInfo, FadeCurve, MixerView, OutputStatus};
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{
@@ -52,6 +52,16 @@ pub trait MixerApi {
     fn clear_track(&mut self, slot: usize) -> Result<(), String>;
     /// Trade places between two lanes without interrupting what is playing.
     fn swap_tracks(&mut self, a: usize, b: usize) -> Result<(), String>;
+
+    /// Output devices, the saved choice, and where the mix is playing.
+    fn outputs(&mut self) -> Result<OutputStatus, String>;
+    /// Pin an output device by id, label or name; `None` follows the system default (and forgets
+    /// the saved choice). The mix moves without being rebuilt. Returns the new state and any
+    /// warnings (the choice could not be saved, a lane was lost).
+    fn select_output(
+        &mut self,
+        device: Option<String>,
+    ) -> Result<(OutputStatus, Vec<String>), String>;
 }
 
 /// Owns the API handle plus the path policy, and answers one JSON-RPC message at a time.

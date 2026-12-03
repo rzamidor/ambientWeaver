@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use ambientweaver_audio::{DeviceInfo, FadeCurve, MixerView, TrackView};
+use ambientweaver_audio::{
+    DeviceInfo, FadeCurve, MixerView, OutputDevice, OutputStatus, PinnedOutput, TrackView,
+};
 
 use crate::handler::MixerApi;
 
@@ -15,6 +17,7 @@ pub struct FakeMixer {
     pub playing: bool,
     /// When set, every mutating call fails with this message.
     pub fail_with: Option<String>,
+    pub outputs: OutputStatus,
 }
 
 impl FakeMixer {
@@ -209,5 +212,42 @@ impl MixerApi for FakeMixer {
             }
             _ => Err(format!("lanes {a} and {b} are not both loaded")),
         }
+    }
+
+    fn outputs(&mut self) -> Result<OutputStatus, String> {
+        Ok(self.outputs.clone())
+    }
+
+    fn select_output(
+        &mut self,
+        device: Option<String>,
+    ) -> Result<(OutputStatus, Vec<String>), String> {
+        self.check()?;
+        self.calls
+            .push(format!("output {}", device.as_deref().unwrap_or("default")));
+        match device {
+            None => {
+                self.outputs.pinned = None;
+                self.outputs.pinned_connected = false;
+                self.outputs.active = None;
+            }
+            Some(requested) => {
+                let found: Option<OutputDevice> = self
+                    .outputs
+                    .devices
+                    .iter()
+                    .find(|device| device.id == requested || device.label == requested)
+                    .cloned();
+                let device =
+                    found.ok_or_else(|| format!("no connected output device {requested:?}"))?;
+                self.outputs.pinned = Some(PinnedOutput {
+                    id: device.id.clone(),
+                    name: device.name.clone(),
+                });
+                self.outputs.pinned_connected = true;
+                self.outputs.active = Some(device.id);
+            }
+        }
+        Ok((self.outputs.clone(), Vec::new()))
     }
 }

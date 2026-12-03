@@ -776,6 +776,11 @@ impl MixerShared {
         self.stream_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A fresh stream starts with a clean record; the old count was about the old device.
+    pub(crate) fn reset_stream_errors(&self) {
+        self.stream_errors.store(0, Ordering::Relaxed);
+    }
+
     pub fn playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
     }

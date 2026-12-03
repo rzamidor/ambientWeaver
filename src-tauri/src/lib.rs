@@ -2,15 +2,23 @@
 //! returns a snapshot. The audio engine stays the single source of truth — the frontend holds
 //! no authoritative mixer state.
 
+mod output;
+
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ambientweaver_audio::{
-    DeviceInfo, Engine, EngineConfig, FadeCurve, MAX_SESSION_BYTES, MAX_TRACKS, MarkerSpec,
-    MixerView, Preset, TrackAudio, decode_file, output_devices,
+    DeviceInfo, DeviceMonitor, Engine, EngineConfig, FadeCurve, MAX_SESSION_BYTES, MAX_TRACKS,
+    MarkerSpec, MixerView, OutputDevices, OutputStatus, PinnedOutput, Preset, TrackAudio,
+    decode_file,
 };
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
+
+/// 512 frames ≈ 10 ms at 48 kHz, inside the plan's 256–512 frame target.
+const BUFFER_FRAMES: u32 = 512;
+/// Event the window listens to for device changes, so the picker updates without polling.
+const OUTPUT_EVENT: &str = "output-changed";
 
 /// Shared with the Tauri command handlers and the MCP listener thread.
 type SharedState = Arc<AppState>;
@@ -18,10 +26,25 @@ type SharedState = Arc<AppState>;
 struct AppState {
     /// The engine and the reason it is missing, behind one lock so a re-open cannot race.
     audio: Mutex<Audio>,
-    /// Output device the user picked; `None` follows the system default.
-    device: Mutex<Option<String>>,
+    /// The output choice and the devices on offer. Always locked *before* `audio` when both are
+    /// needed, never while `audio` is held, so a device change and a command cannot deadlock.
+    output: Mutex<Outputs>,
     /// One sentence about the MCP listener: where it listens, or why it does not.
     mcp: Mutex<String>,
+    /// The running app, once the window exists, so device changes can be pushed to it.
+    app: OnceLock<AppHandle>,
+    /// Reports device changes for the life of the app.
+    monitor: OnceLock<DeviceMonitor>,
+}
+
+#[derive(Default)]
+struct Outputs {
+    /// The device the user chose, or `None` to follow the system default. Saved between runs.
+    pinned: Option<PinnedOutput>,
+    /// The latest device report; `None` until the monitor's first one.
+    devices: Option<OutputDevices>,
+    /// What the stream is open on: `Some(None)` is the system default, `None` is no stream.
+    open: Option<Option<String>>,
 }
 
 #[derive(Default)]
@@ -35,53 +58,187 @@ impl AppState {
     fn open() -> Self {
         let state = Self {
             audio: Mutex::new(Audio::default()),
-            device: Mutex::new(None),
+            output: Mutex::new(Outputs {
+                pinned: output::load_pinned(),
+                ..Outputs::default()
+            }),
             mcp: Mutex::new("not started".to_owned()),
+            app: OnceLock::new(),
+            monitor: OnceLock::new(),
         };
-        if let Err(err) = state.reopen() {
+        if let Err(err) = state.reconcile(true) {
             eprintln!("ambientWeaver: audio unavailable: {err}");
         }
         state
     }
 
-    /// (Re)build the output stream. Used at startup and by the UI's retry after a device error,
-    /// so a dead device no longer requires restarting the app.
-    fn reopen(&self) -> Result<(), String> {
-        // Drop the current stream first: several backends refuse a second stream on a device that
-        // is still open (CPAL reports DeviceBusy), which would make the retry its own failure.
-        // It is dropped outside the lock so a poll or an MCP call does not wait for the teardown.
-        let previous = {
-            let mut guard = self
-                .audio
-                .lock()
-                .map_err(|_| "audio engine lock poisoned".to_owned())?;
-            guard.error = None;
-            guard.engine.take()
-        };
-        drop(previous);
+    /// Bring the stream in line with the choice and what is connected: the pinned device while it
+    /// is there, the system default otherwise. `force` reopens even when nothing changed — the
+    /// window's retry after a device error.
+    fn reconcile(&self, force: bool) -> Result<Vec<String>, String> {
+        let mut outputs = self
+            .output
+            .lock()
+            .map_err(|_| "output lock poisoned".to_owned())?;
+        let result = self.reconcile_locked(&mut outputs, force);
+        drop(outputs);
+        self.notify_output();
+        result
+    }
 
-        let engine = Engine::new(EngineConfig {
-            device: self.device().ok().flatten(),
-            // 512 frames ≈ 10 ms at 48 kHz, inside the plan's 256–512 frame target.
-            buffer_frames: Some(512),
-        });
+    fn reconcile_locked(&self, outputs: &mut Outputs, force: bool) -> Result<Vec<String>, String> {
+        let target = output::target(outputs.pinned.as_ref(), outputs.devices.as_ref());
+        // A stream that reported its device gone is reopened even when the choice still matches:
+        // the sound server restarted under the system default, say. Otherwise "Retry audio"
+        // would be the only way back.
+        let failing = self
+            .audio
+            .lock()
+            .map(|audio| {
+                audio
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.stream_errors() > 0)
+            })
+            .unwrap_or(false);
+        if !force && !failing && outputs.open.as_ref() == Some(&target) {
+            return Ok(Vec::new());
+        }
+        match self.open_on(outputs, target.clone()) {
+            Err(err) if target.is_some() => {
+                // The chosen device is listed but will not open (busy, half-plugged). Keep the
+                // choice, play on the default meanwhile; the next device report tries again.
+                eprintln!(
+                    "ambientWeaver: cannot open {target:?} ({err}); using the system default"
+                );
+                self.open_on(outputs, None)
+            }
+            result => result,
+        }
+    }
+
+    /// Move the mix to `target` (`None` = system default), or start the engine there.
+    fn open_on(
+        &self,
+        outputs: &mut Outputs,
+        target: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let config = EngineConfig {
+            device: target.clone(),
+            buffer_frames: Some(BUFFER_FRAMES),
+        };
         let mut guard = self
             .audio
             .lock()
             .map_err(|_| "audio engine lock poisoned".to_owned())?;
-        match engine {
-            Ok(engine) => {
-                *guard = Audio {
-                    engine: Some(engine),
-                    error: None,
-                };
-                Ok(())
+        let result = if guard.engine.is_some() {
+            // Never a rebuild: the engine hands its mixer to the new stream, so every lane keeps
+            // its audio and playhead.
+            guard
+                .engine
+                .as_mut()
+                .map(|engine| engine.switch_output(&config))
+                .expect("checked above")
+                .map_err(|err| err.to_string())
+        } else {
+            Engine::new(config)
+                .map(|engine| {
+                    guard.engine = Some(engine);
+                    Vec::new()
+                })
+                .map_err(|err| err.to_string())
+        };
+        match &result {
+            Ok(warnings) => {
+                guard.error = None;
+                outputs.open = Some(target);
+                for warning in warnings {
+                    eprintln!("ambientWeaver: switching output: {warning}");
+                }
             }
             Err(err) => {
-                let message = err.to_string();
-                guard.error = Some(message.clone());
-                Err(message)
+                guard.error = Some(err.clone());
+                outputs.open = None;
             }
+        }
+        result
+    }
+
+    /// Pin a device (by id, label or name) or, with `None`, go back to the system default and
+    /// forget the saved choice.
+    fn set_output(&self, requested: Option<String>) -> Result<Vec<String>, String> {
+        let mut outputs = self
+            .output
+            .lock()
+            .map_err(|_| "output lock poisoned".to_owned())?;
+        let pinned = match requested {
+            None => None,
+            Some(requested) => Some(
+                output::resolve(&requested, outputs.devices.as_ref())
+                    .ok_or_else(|| format!("no connected output device {requested:?}"))?,
+            ),
+        };
+        let mut warnings = Vec::new();
+        if let Err(err) = output::save_pinned(pinned.as_ref()) {
+            // The switch still happens; it just will not survive a restart.
+            eprintln!("ambientWeaver: {err}");
+            warnings.push(err);
+        }
+        outputs.pinned = pinned;
+        let result = self.reconcile_locked(&mut outputs, false);
+        drop(outputs);
+        self.notify_output();
+        result.map(|mut more| {
+            warnings.append(&mut more);
+            warnings
+        })
+    }
+
+    /// A new device report from the monitor: follow it, and tell the window.
+    fn on_devices(&self, devices: OutputDevices) {
+        let Ok(mut outputs) = self.output.lock() else {
+            return;
+        };
+        outputs.devices = Some(devices);
+        let result = self.reconcile_locked(&mut outputs, false);
+        drop(outputs);
+        self.notify_output();
+        if let Err(err) = result {
+            eprintln!("ambientWeaver: following a device change: {err}");
+        }
+    }
+
+    fn output_status(&self) -> OutputStatus {
+        let Ok(outputs) = self.output.lock() else {
+            return OutputStatus::default();
+        };
+        let pinned_connected = outputs.pinned.as_ref().is_some_and(|pinned| {
+            match outputs.devices.as_ref() {
+                Some(devices) => devices.contains(&pinned.id),
+                // Before the first report, the pin counts as connected if it opened.
+                None => outputs.open.as_ref() == Some(&Some(pinned.id.clone())),
+            }
+        });
+        OutputStatus {
+            devices: outputs
+                .devices
+                .as_ref()
+                .map(|devices| devices.devices.clone())
+                .unwrap_or_default(),
+            default_id: outputs
+                .devices
+                .as_ref()
+                .and_then(|devices| devices.default_id.clone()),
+            pinned: outputs.pinned.clone(),
+            pinned_connected,
+            active: outputs.open.clone().flatten(),
+            streaming: outputs.open.is_some(),
+        }
+    }
+
+    fn notify_output(&self) {
+        if let Some(app) = self.app.get() {
+            let _ = app.emit(OUTPUT_EVENT, self.output_status());
         }
     }
 
@@ -108,39 +265,6 @@ impl AppState {
         }
     }
 
-    /// The output device the user picked, or `None` for the system default.
-    fn device(&self) -> Result<Option<String>, String> {
-        self.device
-            .lock()
-            .map(|device| device.clone())
-            .map_err(|_| "device lock poisoned".to_owned())
-    }
-
-    /// Point the engine at another output device and rebuild the stream.
-    ///
-    /// A rebuild replaces the engine, so the mix is snapshotted first and put back afterwards:
-    /// switching output must not mean dropping files on five lanes by hand. Lanes that never had a
-    /// file (a test tone) cannot come back, and say so in the warnings.
-    fn set_device(&self, device: Option<String>) -> Result<(), String> {
-        let mix = self.with_engine(|engine| Ok(engine.preset())).ok();
-        {
-            let mut guard = self
-                .device
-                .lock()
-                .map_err(|_| "device lock poisoned".to_owned())?;
-            *guard = device;
-        }
-        self.reopen()?;
-        if let Some(mix) = mix {
-            let warnings = self
-                .with_engine(|engine| engine.apply_preset(&mix).map_err(|err| err.to_string()))?;
-            for warning in warnings {
-                eprintln!("ambientWeaver: restoring the mix after a device change: {warning}");
-            }
-        }
-        Ok(())
-    }
-
     fn mcp(&self) -> String {
         self.mcp
             .lock()
@@ -152,7 +276,10 @@ impl AppState {
         match self.audio.lock() {
             Ok(guard) => AudioStatus {
                 version: env!("CARGO_PKG_VERSION"),
-                running: guard.engine.is_some(),
+                running: guard
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.is_streaming()),
                 error: guard.error.clone(),
                 device: guard
                     .engine
@@ -204,28 +331,41 @@ fn audio_status(state: State<'_, SharedState>) -> Result<AudioStatus, String> {
     Ok(state.status())
 }
 
-/// Rebuild the output stream, e.g. after the device was unplugged or the sound server restarted.
+/// Reopen the output stream, e.g. after the device failed or the sound server restarted. The mix
+/// is handed to the new stream, so nothing on the lanes is lost.
 /// Off the main thread: opening a device can block while the audio server wakes up.
 #[tauri::command(async)]
 fn reopen_audio(state: State<'_, SharedState>) -> Result<(), String> {
-    state.reopen()
+    state.reconcile(true).map(|_| ())
 }
 
-/// Output devices the window can offer, as the backend names them.
+/// The devices on offer, the saved choice, and where the mix is playing.
 #[tauri::command(async)]
-fn list_output_devices() -> Result<Vec<String>, String> {
-    output_devices().map_err(|err| err.to_string())
+fn output_status(state: State<'_, SharedState>) -> OutputStatus {
+    state.output_status()
 }
 
-/// Switch output device (null = the system default) and rebuild the stream around it.
+/// The outcome of a device change: where things stand, and anything worth telling the user (the
+/// choice could not be saved, a lane had to be dropped).
+#[derive(Serialize)]
+struct OutputChange {
+    status: OutputStatus,
+    warnings: Vec<String>,
+}
+
+/// Pin an output device by id (null = follow the system default and forget the saved choice).
 ///
-/// Off the main thread: it opens a device, and it re-decodes the files the mix referenced.
+/// Off the main thread: it opens a device. The mix moves without being rebuilt.
 #[tauri::command(async)]
 fn select_output_device(
     state: State<'_, SharedState>,
     device: Option<String>,
-) -> Result<(), String> {
-    state.set_device(device)
+) -> Result<OutputChange, String> {
+    let warnings = state.set_output(device)?;
+    Ok(OutputChange {
+        status: state.output_status(),
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -501,6 +641,18 @@ struct AppMixer {
 }
 
 impl ambientweaver_mcp::MixerApi for AppMixer {
+    fn outputs(&mut self) -> Result<OutputStatus, String> {
+        Ok(self.state.output_status())
+    }
+
+    fn select_output(
+        &mut self,
+        device: Option<String>,
+    ) -> Result<(OutputStatus, Vec<String>), String> {
+        let warnings = self.state.set_output(device)?;
+        Ok((self.state.output_status(), warnings))
+    }
+
     fn device_info(&mut self) -> Result<DeviceInfo, String> {
         self.state
             .with_engine(|engine| Ok(engine.device_info().clone()))
@@ -803,10 +955,21 @@ pub fn run() {
 
     // Startup markers: if the window never appears, these say which stage stalled.
     let window_stage = started;
+    let setup_state = Arc::clone(&state);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
-        .setup(move |_| {
+        .setup(move |app| {
+            let _ = setup_state.app.set(app.handle().clone());
+            // From here on device changes reach the engine and the window. Started after the
+            // window so its first report has somewhere to go.
+            let monitor_state = Arc::clone(&setup_state);
+            match DeviceMonitor::spawn(move |devices| monitor_state.on_devices(devices)) {
+                Ok(monitor) => {
+                    let _ = setup_state.monitor.set(monitor);
+                }
+                Err(err) => eprintln!("ambientWeaver: no device monitor: {err}"),
+            }
             eprintln!(
                 "ambientWeaver: window ready after {} ms",
                 window_stage.elapsed().as_millis()
@@ -823,7 +986,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             audio_status,
             reopen_audio,
-            list_output_devices,
+            output_status,
             select_output_device,
             mixer_view,
             track_peaks,
@@ -852,7 +1015,83 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_address;
+    use super::{AppState, is_loopback_address};
+    use ambientweaver_audio::list_output_devices;
+
+    /// The whole output policy on real streams: pin, unplug, replug, reset.
+    ///
+    /// Needs a sound server with two or more sinks (see the audio crate's `tests/output_switch.rs`
+    /// for two virtual ones). The unplug is simulated by a device report without the pinned sink;
+    /// the streams it moves between are real.
+    #[test]
+    #[ignore = "needs a running sound server with two or more sinks"]
+    fn a_pinned_device_hands_over_to_the_default_while_unplugged_and_comes_back() {
+        let _env = crate::output::TEST_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("aw-output-{}", std::process::id()));
+        // SAFETY: every test that touches the variable holds `TEST_ENV`.
+        unsafe { std::env::set_var("AMBIENTWEAVER_CONFIG_DIR", &dir) };
+
+        let state = AppState::open();
+        let listed = list_output_devices().expect("device list");
+        assert!(listed.devices.len() >= 2, "needs two sinks");
+        state.on_devices(listed.clone());
+        let status = state.output_status();
+        assert!(status.streaming);
+        assert_eq!(status.active, None, "a fresh start follows the default");
+
+        let chosen = listed.devices[1].clone();
+        state
+            .set_output(Some(chosen.label.clone()))
+            .expect("pin by label");
+        let status = state.output_status();
+        assert_eq!(status.active.as_deref(), Some(chosen.id.as_str()));
+        assert!(status.pinned_connected);
+        assert!(dir.join("settings.json").exists(), "the choice is saved");
+
+        let mut unplugged = listed.clone();
+        unplugged.devices.retain(|device| device.id != chosen.id);
+        state.on_devices(unplugged);
+        let status = state.output_status();
+        assert_eq!(
+            status.active, None,
+            "plays on the default while the device is gone"
+        );
+        assert_eq!(
+            status.pinned.as_ref().map(|pin| pin.id.as_str()),
+            Some(chosen.id.as_str())
+        );
+        assert!(!status.pinned_connected);
+
+        state.on_devices(listed);
+        let status = state.output_status();
+        assert_eq!(
+            status.active.as_deref(),
+            Some(chosen.id.as_str()),
+            "and comes back"
+        );
+
+        // A restart picks the saved choice up.
+        drop(state);
+        let restarted = AppState::open();
+        assert_eq!(
+            restarted.output_status().active.as_deref(),
+            Some(chosen.id.as_str())
+        );
+
+        restarted.set_output(None).expect("reset");
+        let status = restarted.output_status();
+        assert_eq!(status.active, None);
+        assert_eq!(status.pinned, None);
+        assert!(
+            !dir.join("settings.json").exists(),
+            "the reset forgets the choice"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::remove_var("AMBIENTWEAVER_CONFIG_DIR") };
+    }
 
     #[test]
     fn the_mcp_listener_only_accepts_loopback_addresses() {

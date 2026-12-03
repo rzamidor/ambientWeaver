@@ -8,8 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::SampleFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::decode::{DecodeError, DecodedAudio, decode_file};
@@ -18,6 +17,8 @@ use crate::state::{
     MAX_TRACKS, MAX_TRANSITION_MS, MIN_CROSSFADE_MS, MIN_GAIN_DB, MixerShared, MixerView,
     fit_fades,
 };
+
+mod output;
 
 /// Depth of the control→audio command ring.
 const COMMAND_CAPACITY: usize = 64;
@@ -86,9 +87,10 @@ pub struct DeviceInfo {
     pub buffer_frames: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// Output device name, as reported by [`output_devices`]. `None` means the default device.
+    /// Output device id, as reported by [`crate::list_output_devices`] (`"<host>:<device>"`).
+    /// `None` follows the system default. A display name is still accepted for older callers.
     pub device: Option<String>,
     /// Buffer size to request. The plan targets 256–512 frames (5–10 ms at 48 kHz); some
     /// backends reject a fixed size, in which case stream creation fails loudly.
@@ -187,16 +189,6 @@ pub fn test_tone(sample_rate: u32, channels: u16, seconds: f64) -> TrackAudio {
         channels: channels as u16,
         sample_rate,
     }
-}
-
-/// Names of every output device the default host can see.
-pub fn output_devices() -> Result<Vec<String>, EngineError> {
-    let host = cpal::default_host();
-    let devices = host.output_devices()?;
-    Ok(devices
-        .filter_map(|device| device.description().ok())
-        .map(|description| description.name().to_owned())
-        .collect())
 }
 
 /// One lane's saved settings. Presets serialize the mixer, never the audio.
@@ -387,9 +379,12 @@ pub struct Engine {
     /// Decoded bytes held per lane, for the session memory budget.
     decoded_bytes: [usize; MAX_TRACKS],
     session_bytes: usize,
-    // The stream must stay alive for audio to keep playing; dropping it stops playback.
-    // `None` only in tests, which drive the control side without a device.
-    _stream: Option<cpal::Stream>,
+    /// The running stream, which owns the mixer while it plays. `None` in tests, which drive the
+    /// control side without a device, and after a switch to a device that would not open.
+    output: Option<output::Output>,
+    /// The mixer while no stream holds it: a switch whose new device failed to open parks it here
+    /// so the next attempt picks the mix up where it was.
+    parked: Option<Mixer>,
     info: DeviceInfo,
     /// Keeps both ring ends alive in tests; nothing consumes them there.
     #[cfg(test)]
@@ -403,75 +398,16 @@ struct TestRings {
 }
 
 impl Engine {
-    /// Open the default (or named) output device and start the mixer.
+    /// Open the default (or chosen) output device and start the mixer.
     pub fn new(config: EngineConfig) -> Result<Self, EngineError> {
-        let host = cpal::default_host();
-        let device = match &config.device {
-            Some(name) => host
-                .output_devices()?
-                .find(|device| {
-                    device
-                        .description()
-                        .is_ok_and(|description| description.name() == name)
-                })
-                .ok_or_else(|| EngineError::DeviceNotFound(name.clone()))?,
-            None => host
-                .default_output_device()
-                .ok_or(EngineError::NoOutputDevice)?,
-        };
-
-        let name = device
-            .description()
-            .map(|description| description.name().to_owned())
-            .unwrap_or_else(|_| "unknown device".to_owned());
-        let supported = device.default_output_config()?;
-        let sample_format = supported.sample_format();
-        let mut stream_config: StreamConfig = supported.config();
-        let buffer_frames = config.buffer_frames;
-        if let Some(frames) = buffer_frames {
-            stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
-        }
-
         let shared = Arc::new(MixerShared::new());
         let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
         let (recycled_tx, recycled_rx) = rtrb::RingBuffer::new(RECYCLE_CAPACITY);
-
-        // Every sample format needs its own stream type, so we branch once here and the
-        // closure body stays generic.
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                build_stream::<f32>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::F64 => {
-                build_stream::<f64>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::I8 => {
-                build_stream::<i8>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::I16 => {
-                build_stream::<i16>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::I32 => {
-                build_stream::<i32>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::I64 => {
-                build_stream::<i64>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::U8 => {
-                build_stream::<u8>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::U16 => {
-                build_stream::<u16>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::U32 => {
-                build_stream::<u32>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            SampleFormat::U64 => {
-                build_stream::<u64>(&device, &stream_config, &shared, cmd_rx, recycled_tx)
-            }
-            other => return Err(EngineError::UnsupportedSampleFormat(other)),
-        }?;
-        stream.play()?;
+        // The rate and channel count are placeholders: opening the stream re-rates the mixer for
+        // whatever the device runs at.
+        let mixer = Mixer::new(2, 48_000.0, cmd_rx, recycled_tx);
+        let (output, info) =
+            output::Output::open(&config, mixer, &shared).map_err(|failure| failure.error)?;
 
         Ok(Self {
             shared,
@@ -483,17 +419,97 @@ impl Engine {
             load_seq: 0,
             decoded_bytes: [0; MAX_TRACKS],
             session_bytes: MAX_SESSION_BYTES,
-            _stream: Some(stream),
-            info: DeviceInfo {
-                name,
-                sample_rate: supported.sample_rate(),
-                channels: supported.channels(),
-                sample_format: format!("{sample_format:?}"),
-                buffer_frames,
-            },
+            output: Some(output),
+            parked: None,
+            info,
             #[cfg(test)]
             _test_rings: None,
         })
+    }
+
+    /// Move the running mix to another output device (or back to the system default).
+    ///
+    /// The mixer is handed out of the old stream and into the new one, so every lane keeps its
+    /// audio, playhead and fade: no file is decoded again. The old stream fades out over its last
+    /// block and the new one fades in, so the switch does not click. Also the way to recover from a
+    /// dead device: switching to the same target reopens it.
+    ///
+    /// Returns warnings when the mixer could not be recovered from the old stream (a backend that
+    /// neither ran the callback nor dropped it in time). The mix is then rebuilt from the preset
+    /// snapshot, as every switch used to be, and lanes without a file are lost; the warnings say so.
+    /// On error the mixer is kept, parked, and the next switch carries on from it.
+    pub fn switch_output(&mut self, config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+        let carried = match self.output.take() {
+            Some(output) => output.release(self.shared.stream_errors() > 0),
+            None => self.parked.take(),
+        };
+        let mut warnings = Vec::new();
+        let (mixer, rebuild) = match carried {
+            Some(mixer) => (mixer, None),
+            None => {
+                warnings.push(
+                    "the old stream did not hand the mix back; reloading it from its files"
+                        .to_owned(),
+                );
+                (self.fresh_mixer(), Some(self.preset()))
+            }
+        };
+
+        match output::Output::open(config, mixer, &self.shared) {
+            Ok((output, info)) => {
+                self.output = Some(output);
+                self.info = info;
+                self.shared.reset_stream_errors();
+            }
+            Err(failure) => {
+                self.parked = failure.mixer;
+                if self.parked.is_none() {
+                    // Not even the fresh mixer came back: start over with an empty one so the next
+                    // switch has something to play into.
+                    self.parked = Some(self.fresh_mixer());
+                }
+                return Err(failure.error);
+            }
+        }
+
+        if let Some(snapshot) = rebuild {
+            for slot in 0..MAX_TRACKS {
+                if self.lanes[slot]
+                    .as_ref()
+                    .is_some_and(|lane| lane.file.is_none())
+                {
+                    warnings.push(format!(
+                        "track {slot} had no file and could not be restored"
+                    ));
+                }
+            }
+            // The fresh mixer is empty; forget what the old one held before reloading.
+            self.lanes = std::array::from_fn(|_| None);
+            self.peaks = std::array::from_fn(|_| None);
+            self.decoded_bytes = [0; MAX_TRACKS];
+            warnings.extend(self.apply_preset(&snapshot)?);
+        }
+        Ok(warnings)
+    }
+
+    /// Whether a stream is running. False after a switch to a device that would not open.
+    pub fn is_streaming(&self) -> bool {
+        self.output.is_some()
+    }
+
+    /// Device failures the current stream has reported (xruns excluded). Non-zero means it is
+    /// worth reopening even if nothing about the choice changed.
+    pub fn stream_errors(&self) -> u32 {
+        self.shared.stream_errors()
+    }
+
+    /// A new, empty mixer on new rings, for when the old one is lost. The old rings went with it.
+    fn fresh_mixer(&mut self) -> Mixer {
+        let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
+        let (recycled_tx, recycled_rx) = rtrb::RingBuffer::new(RECYCLE_CAPACITY);
+        self.cmd_tx = cmd_tx;
+        self.recycled_rx = recycled_rx;
+        Mixer::new(2, 48_000.0, cmd_rx, recycled_tx)
     }
 
     /// A device-free engine: real rings, real lane bookkeeping, no audio out.
@@ -516,7 +532,8 @@ impl Engine {
             load_seq: 0,
             decoded_bytes: [0; MAX_TRACKS],
             session_bytes,
-            _stream: None,
+            output: None,
+            parked: None,
             info: DeviceInfo {
                 name: "headless".to_owned(),
                 sample_rate: 48_000,
@@ -1644,44 +1661,6 @@ fn counts_as_device_failure(kind: cpal::ErrorKind) -> bool {
     kind != cpal::ErrorKind::Xrun
 }
 
-fn build_stream<T>(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    shared: &Arc<MixerShared>,
-    cmd_rx: rtrb::Consumer<Command>,
-    recycled_tx: rtrb::Producer<Box<[f32]>>,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let channels = config.channels as usize;
-    let mut mixer = Mixer::new(channels, config.sample_rate as f64, cmd_rx, recycled_tx);
-    // Allocated here, on the control thread, so the callback only ever reuses it.
-    let mut scratch = vec![0.0f32; SCRATCH_FRAMES * channels];
-    let error_state = Arc::clone(shared);
-    let shared = Arc::clone(shared);
-
-    device.build_output_stream::<T, _, _>(
-        *config,
-        move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
-            for chunk in output.chunks_mut(scratch.len()) {
-                let buffer = &mut scratch[..chunk.len()];
-                mixer.render(buffer, &shared);
-                for (dst, src) in chunk.iter_mut().zip(buffer.iter()) {
-                    *dst = T::from_sample(*src);
-                }
-            }
-        },
-        move |err: cpal::Error| {
-            eprintln!("ambientweaver-audio: stream error: {err}");
-            if counts_as_device_failure(err.kind()) {
-                error_state.record_stream_error();
-            }
-        },
-        None,
-    )
-}
-
 /// A gain that slides from its current value to a target along a [`FadeCurve`].
 ///
 /// Progress is tracked in `0..=1` and the curve is evaluated per sample, so a transition
@@ -2007,6 +1986,31 @@ impl Mixer {
             cmd_rx,
             recycled_tx,
         }
+    }
+
+    /// Re-rate the mixer for a new stream. Runs on the control thread, between two streams.
+    ///
+    /// Clips stay at their own sample rate and are resampled as they play, so only the numbers
+    /// derived from the device rate change: each lane's source step, and the per-sample step of any
+    /// fade in flight (so a 5 s crossfade still takes 5 s at the new rate). Filter coefficients
+    /// are recomputed every block anyway. A different channel count resets the filter states,
+    /// whose channels no longer line up.
+    fn retarget(&mut self, channels: usize, device_rate: f64) {
+        let channels = channels.max(1);
+        let device_rate = device_rate.max(1.0);
+        let ratio = (self.device_rate / device_rate) as f32;
+        let channels_changed = channels != self.channels;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.step = slot.rate / device_rate;
+            slot.env.step *= ratio;
+            if channels_changed {
+                slot.muffle_state = [0.0; MAX_FILTER_CHANNELS];
+                slot.thin_state = [0.0; MAX_FILTER_CHANNELS];
+            }
+        }
+        self.master.step *= ratio;
+        self.channels = channels;
+        self.device_rate = device_rate;
     }
 
     /// Fill `out` (interleaved `f32`, exactly `channels` per frame) with one block of mix.
@@ -5106,5 +5110,70 @@ mod tests {
         let view = engine.view();
         assert_eq!(view.tracks[0].duck_out_ms, 1_000.0);
         assert_eq!(view.tracks[0].duck_in_ms, 3_000.0);
+    }
+
+    #[test]
+    fn retargeting_keeps_the_playhead_moving_in_seconds() {
+        let mut harness = Harness::new(2);
+        harness.shared.set_playing(true);
+        harness.load_dc(0, QUIET, RATE as usize * 10);
+        harness.render_blocks(10);
+        let before = harness.mixer.slots[0].as_ref().expect("loaded").pos;
+
+        // The device moves to 96 kHz: one output frame now covers half a source frame.
+        harness.mixer.retarget(2, 96_000.0);
+        assert_eq!(harness.mixer.slots[0].as_ref().expect("loaded").step, 0.5);
+
+        // 0.1 s at the new rate (9 600 frames) must still move the playhead by 0.1 s of clip.
+        harness.render_blocks(20);
+        let after = harness.mixer.slots[0].as_ref().expect("loaded").pos;
+        assert!(
+            (after - before - 4_800.0).abs() < 1.0,
+            "moved {} source frames, expected 4800",
+            after - before
+        );
+    }
+
+    #[test]
+    fn retargeting_keeps_a_fade_in_flight_at_its_length_in_seconds() {
+        let mut harness = Harness::new(2);
+        // A 0.1 s fade, half done at 48 kHz.
+        harness.mixer.master.retarget(1.0, RATE as f32 * 0.1, true);
+        for _ in 0..(RATE as usize / 20) {
+            harness.mixer.master.advance(FadeCurve::Linear, 0.0);
+        }
+        harness.mixer.retarget(2, 96_000.0);
+
+        // The other 0.05 s is 4 800 frames at 96 kHz.
+        let mut frames = 0usize;
+        while harness.mixer.master.progress < 1.0 {
+            harness.mixer.master.advance(FadeCurve::Linear, 0.0);
+            frames += 1;
+            assert!(frames < 100_000, "the fade never finished");
+        }
+        assert!(
+            frames.abs_diff(4_800) <= 48,
+            "the rest of the fade took {frames} frames, expected about 4800"
+        );
+    }
+
+    #[test]
+    fn retargeting_to_other_channels_resets_the_filters() {
+        let mut harness = Harness::new(2);
+        harness.load_dc(0, QUIET, RATE as usize);
+        harness.render_blocks(1);
+        let slot = harness.mixer.slots[0].as_mut().expect("loaded");
+        slot.muffle_state = [0.3; MAX_FILTER_CHANNELS];
+
+        // Same layout: the filter keeps its memory, so the switch does not thump.
+        harness.mixer.retarget(2, 44_100.0);
+        let slot = harness.mixer.slots[0].as_ref().expect("loaded");
+        assert_eq!(slot.muffle_state, [0.3; MAX_FILTER_CHANNELS]);
+
+        // A different channel count: the per-channel state no longer lines up.
+        harness.mixer.retarget(6, 44_100.0);
+        let slot = harness.mixer.slots[0].as_ref().expect("loaded");
+        assert_eq!(slot.muffle_state, [0.0; MAX_FILTER_CHANNELS]);
+        assert_eq!(harness.mixer.channels, 6);
     }
 }

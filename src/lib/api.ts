@@ -3,16 +3,16 @@
 // change rather than keeping its own copy.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { AudioStatus, FadeCurve, MarkerSpec, MixerView } from "./types";
+import type { AudioStatus, FadeCurve, MarkerSpec, MixerView, OutputStatus } from "./types";
 
 export const api = {
   audioStatus: () => invoke<AudioStatus>("audio_status"),
   reopenAudio: () => invoke("reopen_audio"),
-  /** Names as the backend reports them, for the output picker. */
-  outputDevices: () => invoke<string[]>("list_output_devices"),
-  /** `null` follows the system default; the mix is restored after the rebuild. */
+  /** Devices on offer, the saved choice and where the mix plays. Pushed as `output-changed` too. */
+  outputStatus: () => invoke<OutputStatus>("output_status"),
+  /** Pin a device by id; `null` follows the system default and forgets the saved choice. */
   selectOutputDevice: (device: string | null) =>
-    invoke("select_output_device", { device }),
+    invoke<{ status: OutputStatus; warnings: string[] }>("select_output_device", { device }),
   mixerView: () => invoke<MixerView>("mixer_view"),
 
   setPlaying: (playing: boolean) => invoke("set_playing", { playing }),

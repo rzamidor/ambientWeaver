@@ -5,6 +5,9 @@ members = ["crates/ambientweaver-audio", "crates/ambientweaver-mcp", "src-tauri"
 [workspace.package]
 version = "0.7.2"
 edition = "2024"
+# The oldest compiler that builds the workspace: Tauri 2.12 and its plugins declare 1.90. Cargo
+# then says so up front instead of failing deep in a dependency.
+rust-version = "1.90"
 license = "MIT"
 
 [workspace.dependencies]

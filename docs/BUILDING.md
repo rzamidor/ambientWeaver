@@ -5,8 +5,10 @@ on Linux; the Windows notes are at the end.
 
 ## Prerequisites
 
-- **Rust** — edition 2024, so rustc ≥ 1.85 (`rustup` is the easy path).
-- **Node** ≥ 20 and npm.
+- **Rust** ≥ 1.90 (`rustup` is the easy path). Edition 2024 alone would allow 1.85, but Tauri 2.12
+  and its plugins require 1.90; `rust-version` in `Cargo.toml` says so.
+- **Node** ≥ 22.18 and npm: the first release that runs the TypeScript tests without a flag (CI
+  uses 24).
 - **Linux system packages** (Arch names): `webkit2gtk-4.1`, `gtk3`, `libsoup3`, `librsvg`,
   `alsa-lib`, and `pipewire` (or `libpulse` / `jack` — CPAL picks whichever host is present).
 
@@ -44,6 +46,19 @@ cargo run -p ambientweaver-audio --bin ambientweaver-cli -- \
 ```
 
 `ambientweaver-cli --help` has the rest.
+
+Device switching has live tests, ignored by default because they need a sound server with two
+sinks. On a PipeWire desktop two virtual ones do:
+
+```sh
+pactl load-module module-null-sink sink_name=aw_test_a
+pactl load-module module-null-sink sink_name=aw_test_b
+cargo test --workspace -- --ignored --test-threads=1
+pactl unload-module module-null-sink    # removes both again
+```
+
+They move a playing mix between the sinks and check the playhead carries on, and walk the window's
+output policy through pin, unplug, replug, restart and reset.
 
 ## What "done" means
 
@@ -172,7 +187,7 @@ git tag v0.7.2 && git push origin v0.7.2
 
 ## Building on Windows
 
-Prerequisites: the Rust MSVC toolchain, Node ≥ 20, and the WebView2 runtime (present on Windows 11
+Prerequisites: the Rust MSVC toolchain, Node ≥ 22.18, and the WebView2 runtime (present on Windows 11
 and current Windows 10). Then, in PowerShell:
 
 ```powershell

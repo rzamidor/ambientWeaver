@@ -4,6 +4,7 @@ The window is one mixer: a header with master controls and the output device, th
 This page describes what each part does; the engine's internal rules live in
 [`AGENTS.md`](../AGENTS.md).
 
+- [Output device](#output-device)
 - [Lanes](#lanes)
 - [Transport](#transport)
 - [Waveform, fades and seeking](#waveform-fades-and-seeking)
@@ -12,6 +13,30 @@ This page describes what each part does; the engine's internal rules live in
 - [Presets](#presets)
 - [Look and feel](#look-and-feel)
 - [Loaded audio](#loaded-audio)
+
+## Output device
+
+The `out` picker in the header chooses where the mix plays. Its first entry is **System default**,
+which names the device the default currently points to (`System default → Easy Effects Sink`) and
+follows it when you change the default in your desktop's sound settings. Below it is every device a
+mix can go to — on PipeWire, the real sinks only, never other apps' streams.
+
+| To do this | Do that |
+|---|---|
+| Play on one device | Pick it. The choice is remembered across restarts |
+| Go back to following the default | Pick **System default**, or press `↺` next to the picker. This also forgets the saved choice |
+| Use a device that is unplugged | Pick it while it is connected; while it is away the mix plays on the default and the picker shows it as `(not connected)`. It moves back by itself when the device returns |
+
+Switching never reloads anything: every lane keeps playing from the same sample, with a 10 ms fade
+across the switch. If the device fails, **Retry audio** reopens it the same way.
+
+The choice is kept in `settings.json` in the app's config folder (`~/.config/dev.ambientweaver.app/`
+on Linux, `%APPDATA%\dev.ambientweaver.app\` on Windows), not in presets, so a preset still plays on
+someone else's machine. `AMBIENTWEAVER_CONFIG_DIR` moves that folder.
+
+If you once moved ambientWeaver to another device in `pavucontrol` (or another mixer), WirePlumber
+remembers that route for the app and keeps applying it to **System default** too. Move it back to
+the default sink there once and this picker is in charge again.
 
 ## Lanes
 

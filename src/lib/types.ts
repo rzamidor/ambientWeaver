@@ -58,6 +58,34 @@ export type DeviceInfo = {
   buffer_frames: number | null;
 };
 
+/** One device a mix can be sent to. Mirrors `ambientweaver_audio::OutputDevice`. */
+export type OutputDevice = {
+  /** Stable id, `"<host>:<device>"`, e.g. `pipewire:alsa_output.usb-…`. What gets saved. */
+  id: string;
+  name: string;
+  /** `name`, numbered when several devices share it. */
+  label: string;
+};
+
+/** Mirrors `ambientweaver_audio::PinnedOutput`. */
+export type PinnedOutput = {
+  id: string;
+  name: string;
+};
+
+/** Mirrors `ambientweaver_audio::OutputStatus`. */
+export type OutputStatus = {
+  devices: OutputDevice[];
+  /** The device the system default points to, when the backend can say. */
+  default_id: string | null;
+  /** The chosen device, or null to follow the system default. */
+  pinned: PinnedOutput | null;
+  pinned_connected: boolean;
+  /** Where the stream is open: a device id, or null for the system default. */
+  active: string | null;
+  streaming: boolean;
+};
+
 export type AudioStatus = {
   /** The build, straight from the Rust crate version, so a bug report names one version. */
   version: string;

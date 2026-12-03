@@ -3,6 +3,7 @@ name = "ambientweaver-mcp"
 description = "MCP (Model Context Protocol) server for the ambientWeaver mixer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

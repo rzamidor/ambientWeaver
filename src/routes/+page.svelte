@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
@@ -12,12 +13,20 @@
     highestLoadedSlot,
   } from "$lib/lanes";
   import { meterWidth } from "$lib/meters";
+  import {
+    OUTPUT_EVENT,
+    SYSTEM_DEFAULT,
+    outputOptions,
+    outputWarning,
+    selectedOutput,
+  } from "$lib/outputs";
   import { api } from "$lib/api";
   import {
     AUDIO_EXTENSIONS,
     MAX_TRANSITION_SECONDS,
     type AudioStatus,
     type MixerView,
+    type OutputStatus,
   } from "$lib/types";
 
   /** Lanes shown in the UI; the engine always has `maxLanes` slots behind them. */
@@ -35,9 +44,8 @@
   let moveFrom = $state<number | null>(null);
   let moveTo = $state<number | null>(null);
 
-  /** Output devices the backend offers, and the one the user picked (null = system default). */
-  let devices = $state<string[]>([]);
-  let chosenDevice = $state<string | null>(null);
+  /** Devices on offer, the saved choice and where the mix plays; the backend pushes changes. */
+  let outputs = $state<OutputStatus | null>(null);
 
   let crossfadeFrom = $state(0);
   let crossfadeTo = $state(1);
@@ -73,9 +81,25 @@
   onMount(() => {
     void refreshStatus();
     void refresh();
-    // The device list changes with the sound server, not with the mix: fetch it once here and again
-    // whenever the picker gets focus, so a backend that was still waking up heals on its own.
-    void loadDevices();
+    // The device list changes with the sound server, not with the mix: read it once, then let the
+    // backend push every change (a device plugged in, the default moved, the chosen one unplugged).
+    // Listen first, then read, so a change landing in between is not lost; and if the window goes
+    // away before the listener is registered, drop it instead of leaking it.
+    let disposed = false;
+    let stopOutputs: (() => void) | undefined;
+    void (async () => {
+      const unlisten = await listen<OutputStatus>(OUTPUT_EVENT, (event) => {
+        outputs = event.payload;
+        // The header names the device the stream is open on.
+        void refreshStatus();
+      });
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      stopOutputs = unlisten;
+      await loadOutputs();
+    })();
 
     // Low-rate polling for meters and playheads: the plan asks for ~10 fps of visual feedback.
     const timer = window.setInterval(() => {
@@ -111,7 +135,9 @@
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
+      disposed = true;
       stopDrag?.();
+      stopOutputs?.();
       // A lane can be cleared from under a drag; leftover listeners would keep writing to it.
       stopLaneMove();
     };
@@ -273,36 +299,49 @@
     await refreshStatus();
   }
 
-  /** Refresh the device list; a backend with nothing to report leaves the default option alone. */
-  async function loadDevices(): Promise<void> {
+  async function loadOutputs(): Promise<void> {
     try {
-      devices = await api.outputDevices();
-    } catch {
-      devices = [];
+      outputs = await api.outputStatus();
+    } catch (err) {
+      error = String(err);
     }
   }
 
   /**
-   * Point the engine at another output device.
-   *
-   * The rebuild replaces the engine, so the app snapshots the mix and puts it back: the lanes come
-   * back with their files re-decoded, and a lane that was only a test tone is the one thing lost.
+   * Send the mix to another output, or back to the system default (which also forgets the saved
+   * choice). The engine hands the running mix to the new stream: nothing is reloaded, nothing
+   * restarts.
    */
-  async function chooseDevice(name: string): Promise<void> {
-    const previous = chosenDevice;
-    chosenDevice = name === "" ? null : name;
-    const label = chosenDevice ?? "the system default";
-    notice = `switching output to ${label}…`;
-    try {
-      await api.selectOutputDevice(chosenDevice);
-      notice = `output: ${label}`;
-    } catch (err) {
-      // The stream did not move, so the picker must not claim it did.
-      chosenDevice = previous;
-      error = String(err);
+  async function chooseOutput(value: string, picker?: HTMLSelectElement): Promise<void> {
+    // Re-picking a chosen device that is unplugged changes nothing; it is already waited for.
+    if (value !== SYSTEM_DEFAULT && value === outputs?.pinned?.id && !outputs.pinned_connected) {
+      return;
     }
+    const device = value === SYSTEM_DEFAULT ? null : value;
+    const label = outputOptions(outputs).find((option) => option.value === value)?.label ?? value;
+    notice = device ? `switching output to ${label}…` : "switching to the system default…";
+    try {
+      const change = await api.selectOutputDevice(device);
+      outputs = change.status;
+      error = "";
+      // Chosen and saved, but if the device would not open the mix is on the default; the warning
+      // line says so, and the notice must not claim otherwise.
+      const landed = device === null || change.status.active === device;
+      const done = device
+        ? landed
+          ? `output: ${label} (remembered)`
+          : `${label} remembered, but it would not open`
+        : "following the system default (saved choice cleared)";
+      notice = [done, ...change.warnings].join("; ");
+    } catch (err) {
+      // The stream did not move; re-read so the picker shows where the mix really is.
+      error = String(err);
+      await loadOutputs();
+    }
+    // The picker's value is one-way: if the state came back unchanged, Svelte has nothing to write
+    // and the element would keep showing the rejected pick. Put it back explicitly.
+    if (picker) picker.value = selectedOutput(outputs);
     await refreshStatus();
-    await refresh();
   }
 
   async function pickFile(slot: number) {
@@ -383,21 +422,30 @@
       <label class="output">
         <span>out</span>
         <select
-          value={chosenDevice ?? ""}
-          title="output device (the mix comes back after the switch)"
-          onfocus={() => void loadDevices()}
-          onchange={(event) => void chooseDevice(event.currentTarget.value)}
+          value={selectedOutput(outputs)}
+          title="output device — remembered across restarts; System default forgets it"
+          onchange={(event) => void chooseOutput(event.currentTarget.value, event.currentTarget)}
         >
-          <option value="">system default</option>
-          {#each devices as name (name)}
-            <option value={name}>{name}</option>
+          {#each outputOptions(outputs) as option (option.value)}
+            <option value={option.value}>{option.label}</option>
           {/each}
         </select>
+        {#if outputs?.pinned}
+          <button
+            class="reset"
+            title="forget this device and follow the system default"
+            onclick={() => void chooseOutput(SYSTEM_DEFAULT)}>↺</button
+          >
+        {/if}
       </label>
       <button onclick={savePreset}>💾 Save preset</button>
       <button onclick={loadPreset}>📥 Load preset</button>
     </div>
   </header>
+
+  {#if outputWarning(outputs)}
+    <p class="notice output-warning">{outputWarning(outputs)}</p>
+  {/if}
 
   {#if !(status?.running ?? true) || (view?.stream_errors ?? 0) > 0}
     <p class="bad">
@@ -558,6 +606,10 @@
     gap: 0.35rem;
     font-size: 0.75rem;
     color: var(--text-dim);
+  }
+
+  .output .reset {
+    padding: 0.1rem 0.4rem;
   }
 
   .output select {

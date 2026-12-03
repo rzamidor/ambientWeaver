@@ -72,6 +72,7 @@ name = "ambientweaver-audio"
 version = "0.7.2"
 dependencies = [
  "cpal",
+ "pipewire",
  "rtrb",
  "serde",
  "serde_json",

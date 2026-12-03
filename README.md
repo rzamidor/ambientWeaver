@@ -21,6 +21,9 @@ Rust audio engine, Tauri v2 window, everything local: no accounts, no cloud, no 
 - **Handovers.** One lane fades into another over N seconds and starts it from its top — an
   equal-power crossfade, never a hard cut.
 - **Presets.** The whole mix saves to versioned JSON and recalls exactly.
+- **Outputs that stay put.** Follow the system default or pin a device; the choice is remembered,
+  an unplugged device hands over to the default and takes the mix back when it returns, and a switch
+  never interrupts what is playing.
 - **Agent-drivable.** An MCP server runs *inside* the app, so a local AI agent drives the same engine
   the window shows — never a second mixer.
 
@@ -62,7 +65,7 @@ clients such as Claude Desktop. Start the app first — the engine, not the brid
 }
 ```
 
-Setup, the 14 tools, the path policy and every environment variable: [`docs/MCP.md`](docs/MCP.md).
+Setup, the 16 tools, the path policy and every environment variable: [`docs/MCP.md`](docs/MCP.md).
 
 ## Documentation
 

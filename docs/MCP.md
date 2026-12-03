@@ -49,7 +49,7 @@ device name — "listening on …", or why not.
 
 ## Tools
 
-Fourteen, all addressed by **lane index** (0-based, as the window numbers them):
+Sixteen. The lane tools are addressed by **lane index** (0-based, as the window numbers them):
 
 | Tool | Does |
 |---|---|
@@ -66,6 +66,8 @@ Fourteen, all addressed by **lane index** (0-based, as the window numbers them):
 | `crossfade` | Fades one lane out while another fades in, over one duration |
 | `silence_track` | Silences a lane but keeps its playhead moving |
 | `restart_track` | Rewinds a lane and fades it back in from silence |
+| `list_outputs` | Output devices with their ids, where the system default points, the saved choice, and where the mix plays now |
+| `set_output` | Moves the mix to a device (id, label or name), or `null` / `"default"` to follow the system default and forget the saved choice. Remembered across restarts, so agents should only change it when asked |
 
 Two **resources** for clients that read state instead of calling tools:
 `ambientweaver://mixer/state` and `ambientweaver://mixer/device`.

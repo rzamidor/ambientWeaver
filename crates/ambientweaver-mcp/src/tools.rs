@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use ambientweaver_audio::{FadeCurve, MixerView};
+use ambientweaver_audio::{FadeCurve, MixerView, OutputStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -208,6 +208,30 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "list_outputs",
+            description: "Output devices the mix can play on (each with the id to select it), which \
+                          one the system default points to, the device the user chose if any, and \
+                          where the mix is playing right now.",
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
+        ToolDefinition {
+            name: "set_output",
+            description: "Move the mix to another output device. `device` is an id (or label) from \
+                          list_outputs; null or \"default\" follows the system default and forgets \
+                          the saved choice. The choice is remembered across restarts, so only change \
+                          it when the user asks. The mix keeps playing from where it was.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "device": {
+                        "type": ["string", "null"],
+                        "description": "device id or label, or null / \"default\" for the system default"
+                    }
+                },
+                "required": ["device"]
+            }),
+        },
+        ToolDefinition {
             name: "restart_track",
             description: "Move a lane's playhead back to the start (it fades back in from silence).",
             input_schema: json!({
@@ -283,6 +307,11 @@ struct LoadArgs {
 #[derive(Deserialize)]
 struct PlayingArgs {
     playing: bool,
+}
+
+#[derive(Deserialize)]
+struct OutputArgs {
+    device: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +412,40 @@ fn summarize(view: &MixerView) -> Value {
                 "level_db": level_db(track.meter),
             }))
             .collect::<Vec<_>>(),
+    })
+}
+
+/// What an agent needs to know about outputs, with ids next to the labels it would say aloud.
+fn outputs_summary(status: &OutputStatus) -> Value {
+    let label_of = |id: &str| {
+        status
+            .devices
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.label.clone())
+    };
+    let playing_on = if !status.streaming {
+        Value::Null
+    } else {
+        match &status.active {
+            Some(id) => json!(label_of(id).unwrap_or_else(|| id.clone())),
+            None => json!("system default"),
+        }
+    };
+    json!({
+        "playing_on": playing_on,
+        "following_default": status.pinned.is_none(),
+        "default_device": status.default_id.as_deref().and_then(label_of),
+        "chosen": status.pinned.as_ref().map(|pinned| json!({
+            "id": pinned.id,
+            "name": pinned.name,
+            "connected": status.pinned_connected,
+        })),
+        "devices": status.devices.iter().map(|device| json!({
+            "id": device.id,
+            "label": device.label,
+            "default": status.default_id.as_deref() == Some(device.id.as_str()),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -587,6 +650,34 @@ pub fn call(
                 )),
                 Err(err) => ToolResult::error(err),
             },
+            Err(result) => result,
+        },
+
+        "list_outputs" => match api.outputs() {
+            Ok(status) => ToolResult::ok(outputs_summary(&status)),
+            Err(err) => ToolResult::error(err),
+        },
+
+        "set_output" => match parse::<OutputArgs>(&arguments) {
+            Ok(args) => {
+                // "default" and "system default" (what list_outputs itself says) mean the same as null.
+                let device = args.device.filter(|device| {
+                    let device = device.trim();
+                    !device.is_empty()
+                        && !device.eq_ignore_ascii_case("default")
+                        && !device.eq_ignore_ascii_case("system default")
+                });
+                match api.select_output(device) {
+                    Ok((status, warnings)) => {
+                        let mut summary = outputs_summary(&status);
+                        if !warnings.is_empty() {
+                            summary["warnings"] = json!(warnings);
+                        }
+                        ToolResult::ok(summary)
+                    }
+                    Err(err) => ToolResult::error(err),
+                }
+            }
             Err(result) => result,
         },
 
@@ -889,5 +980,86 @@ mod tests {
                 definition.name
             );
         }
+    }
+
+    fn two_outputs() -> FakeMixer {
+        let mut mixer = FakeMixer::with_track(0);
+        mixer.outputs = OutputStatus {
+            devices: vec![
+                ambientweaver_audio::OutputDevice {
+                    id: "pipewire:easyeffects_sink".to_owned(),
+                    name: "Easy Effects Sink".to_owned(),
+                    label: "Easy Effects Sink".to_owned(),
+                },
+                ambientweaver_audio::OutputDevice {
+                    id: "pipewire:alsa_output.usb-Sharkoon".to_owned(),
+                    name: "Sharkoon Gaming DAC".to_owned(),
+                    label: "Sharkoon Gaming DAC".to_owned(),
+                },
+            ],
+            default_id: Some("pipewire:easyeffects_sink".to_owned()),
+            streaming: true,
+            ..OutputStatus::default()
+        };
+        mixer
+    }
+
+    #[test]
+    fn list_outputs_names_the_default_and_where_the_mix_plays() {
+        let mut mixer = two_outputs();
+        let result = call_tool(&mut mixer, "list_outputs", json!({}));
+        assert!(!result.is_error, "{}", result.text);
+        let value: Value = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(value["playing_on"], "system default");
+        assert_eq!(value["following_default"], true);
+        assert_eq!(value["default_device"], "Easy Effects Sink");
+        assert_eq!(
+            value["devices"][1]["id"],
+            "pipewire:alsa_output.usb-Sharkoon"
+        );
+        assert_eq!(value["devices"][0]["default"], true);
+    }
+
+    #[test]
+    fn set_output_pins_by_id_or_label_and_default_unpins() {
+        let mut mixer = two_outputs();
+        let result = call_tool(
+            &mut mixer,
+            "set_output",
+            json!({ "device": "Sharkoon Gaming DAC" }),
+        );
+        assert!(!result.is_error, "{}", result.text);
+        let value: Value = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(value["playing_on"], "Sharkoon Gaming DAC");
+        assert_eq!(value["chosen"]["id"], "pipewire:alsa_output.usb-Sharkoon");
+
+        for reset in [
+            json!({ "device": null }),
+            json!({ "device": "default" }),
+            json!({ "device": "System default" }),
+        ] {
+            let result = call_tool(&mut mixer, "set_output", reset);
+            let value: Value = serde_json::from_str(&result.text).unwrap();
+            assert_eq!(value["following_default"], true);
+            assert_eq!(value["chosen"], Value::Null);
+        }
+        // "default" reaches the mixer as no device at all, the same as null.
+        assert_eq!(
+            mixer.calls,
+            [
+                "output Sharkoon Gaming DAC",
+                "output default",
+                "output default",
+                "output default"
+            ]
+        );
+    }
+
+    #[test]
+    fn set_output_reports_an_unknown_device() {
+        let mut mixer = two_outputs();
+        let result = call_tool(&mut mixer, "set_output", json!({ "device": "HDMI" }));
+        assert!(result.is_error);
+        assert!(result.text.contains("HDMI"), "{}", result.text);
     }
 }

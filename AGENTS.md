@@ -21,13 +21,16 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
 - `src-tauri` translates: validate the input, call one engine method, return a snapshot. No mixing
   logic, no decoding.
 - `src/` (Svelte 5 runes) holds no authoritative mixer state: every call goes through
-  `src/lib/api.ts`, which sends commands and polls `mixer_view` at ~10 fps.
+  `src/lib/api.ts`, which sends commands and polls `mixer_view` at ~10 fps; output devices are
+  pushed instead, as the `output-changed` event.
 - `src/lib/types.ts` mirrors the Rust structs field for field (snake_case); renaming on either side
   breaks the other.
 - Inside the engine crate: `state.rs` (atomics, constants, `FadeCurve`, preset types), `engine.rs`
-  (slots, command ring, scheduling, mixing), `decode.rs` (symphonia), `peaks.rs` (waveform
-  envelope), `bin/cli.rs` (headless harness).
-- `src-tauri/src/lib.rs` holds every Tauri command and `AppState`; `main.rs` only calls `run()`.
+  (slots, command ring, scheduling, mixing), `engine/output.rs` (the cpal stream and the mixer
+  hand-off), `devices.rs` (device ids, the sink filter, `DeviceMonitor`), `decode.rs` (symphonia),
+  `peaks.rs` (waveform envelope), `bin/cli.rs` (headless harness).
+- `src-tauri/src/lib.rs` holds every Tauri command and `AppState`; `src-tauri/src/output.rs` the
+  output policy (pin / follow default / fall back) and its settings file; `main.rs` only calls `run()`.
 
 ## Engine contracts (do not break these)
 
@@ -161,10 +164,35 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     lane (`MAX_FILTER_CHANNELS`; extra channels pass through dry) and lives on the audio thread —
     which is also why its maths is `f64`: `f32::exp` would raise the glibc floor.
 
+27. **The mixer outlives its stream.** `Engine::switch_output` is the only way to change device or
+    reopen one. It raises the stream's release flag; the callback renders one block that fades to
+    silence, moves the `Mixer` into a one-slot rtrb ring and writes silence from then on. If the
+    callback never runs again, the closure's `Drop` sends it home instead; if neither returns it
+    within the timeouts, the engine rebuilds from `preset()` and returns warnings. `Mixer::retarget`
+    re-rates it on the control thread (source steps, envelope steps in flight; filter state reset
+    when the channel count changes), and the new callback fades in over `HANDOFF_FADE_MS`. Anything
+    new in `Mixer` that depends on the device rate or channel count must be updated there. A device
+    that fails to open parks the mixer in `Engine::parked`; never drop it.
+28. **Devices are ids, never names.** Store and pass cpal's `DeviceId` string (`pipewire:<node.name>`);
+    names are labels and repeat. On PipeWire, cpal's output list also holds `sink_default` /
+    `output_default` and every app's playback stream (often all named `unknown`); `devices::tidy`
+    keeps sinks only (duplex devices, narrowed by the watcher's media classes). The window keys its
+    picker by id; a keyed `{#each}` over duplicate names throws in Svelte 5, even in production.
+29. **Output policy lives in `src-tauri/src/output.rs`, and the output lock comes first.** Pinned
+    and connected → that device; otherwise the system default, keeping the pin. "System default" is
+    the reset and deletes `settings.json`. `AppState.output` is locked before `audio` and never while
+    `audio` is held.
+
 ## Backends and versions
 
 - CPAL 0.18 with the `pipewire` feature: `default_host()` prefers PipeWire → PulseAudio → ALSA.
   Never assume `/dev/snd` exists; probe with `ambientweaver-cli devices`.
+- The PipeWire device watcher uses the `pipewire` crate cpal already builds (0.10). It calls
+  `pw::init()` once and never deinits: cpal's own init guard deinits when its count reaches zero
+  (between two streams), which must not pull libpipewire out from under the watcher. CPAL has no
+  hotplug callback, so without PipeWire the monitor polls every 2 s.
+- A default-device stream on PipeWire follows `default.audio.sink` on its own; a pinned one carries
+  `target.object` (the node serial, which changes on replug — reopen by id, never by serial).
 - CPAL 0.18 API: `build_output_stream(config, cb, err_cb, None)` takes `StreamConfig` **by value**,
   `sample_rate` is a plain `u32`, playback starts with `stream.play()`.
 - symphonia 0.6: `Probe::probe(&hint, mss, fmt_opts, meta_opts)`,

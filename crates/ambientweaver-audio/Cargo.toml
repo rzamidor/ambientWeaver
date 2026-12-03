@@ -3,6 +3,7 @@ name = "ambientweaver-audio"
 description = "Real-time mixer engine for ambientWeaver: lock-free, allocation-free audio callback"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -14,12 +15,18 @@ symphonia = { workspace = true, features = ["mp3", "isomp4", "aac"] }
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The output-device watcher follows the PipeWire graph directly (sinks coming and going, the
+# default sink). Same crate and version cpal's PipeWire host already builds, so no new system
+# dependency; only compiled with the `pipewire` feature.
+pipewire = { version = "0.10", optional = true }
+
 [features]
 default = ["pipewire"]
 # Linux backends. CPAL's ALSA host is always compiled in; these add the
 # PipeWire / PulseAudio / JACK hosts, which is what actually reaches the
 # desktop session's sound server.
-pipewire = ["cpal/pipewire"]
+pipewire = ["cpal/pipewire", "dep:pipewire"]
 pulseaudio = ["cpal/pulseaudio"]
 jack = ["cpal/jack"]
 # Ask the OS for real-time scheduling for the audio callback thread.

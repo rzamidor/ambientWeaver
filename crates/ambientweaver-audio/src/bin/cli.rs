@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ambientweaver_audio::{
-    Engine, EngineConfig, FadeCurve, TrackView, output_devices, rms_to_db, test_tone,
+    Engine, EngineConfig, FadeCurve, TrackView, list_output_devices, rms_to_db, test_tone,
 };
 
 const MONITOR_INTERVAL: Duration = Duration::from_millis(250);
@@ -46,7 +46,7 @@ OPTIONS:
   --duration MS      crossfade length (default: 3000)
   --after S          seconds to play before the crossfade starts (default: 2)
   --save-preset P    save the mixer to P and read it back to prove the round trip
-  --device NAME      output device, see `ambientweaver-cli devices`
+  --device ID        output device id (or name), see `ambientweaver-cli devices`
   --buffer-frames N  request a fixed device buffer size (e.g. 256 or 512)"
         .to_string()
 }
@@ -182,12 +182,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Devices => {
-            let devices = output_devices()?;
-            if devices.is_empty() {
+            let listed = list_output_devices()?;
+            if listed.devices.is_empty() {
                 println!("no output devices found");
             }
-            for device in devices {
-                println!("{device}");
+            // The id is what `--device` (and the window's saved choice) uses; the label is for people.
+            for device in &listed.devices {
+                let marker = if listed.default_id.as_deref() == Some(device.id.as_str()) {
+                    " (default)"
+                } else {
+                    ""
+                };
+                println!("{}{marker}\n    {}", device.label, device.id);
             }
             Ok(())
         }
