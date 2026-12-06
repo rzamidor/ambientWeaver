@@ -5,6 +5,7 @@
   import { maxFadeMs } from "$lib/fade-drag";
   import MarkerLadder from "$lib/MarkerLadder.svelte";
   import { anchorOnTop, ownsTime } from "$lib/markers";
+  import { atEnd, headerLabel } from "$lib/playlist";
   import { meterWidth } from "$lib/meters";
   import { formatTime, parseSeek } from "$lib/time";
   import {
@@ -13,6 +14,7 @@
     type MarkerKind,
     type MarkerRelation,
     type MarkerSpec,
+    type PlaylistEntry,
     type TrackView,
   } from "$lib/types";
 
@@ -28,6 +30,8 @@
     onChange: () => void;
     onError: (message: string) => void;
     onPickFile: (slot: number) => void;
+    /** Ask for a folder, to play this lane through it. */
+    onPickFolder: (slot: number) => void;
     /** Begin dragging this lane by its grip. */
     onStartMove: (slot: number) => void;
     /** Lanes the window currently shows, for the handover target picker. */
@@ -43,6 +47,7 @@
     onChange,
     onError,
     onPickFile,
+    onPickFolder,
     onStartMove,
     slots,
   }: Props = $props();
@@ -55,6 +60,48 @@
       onError(String(err));
     }
   }
+
+  /**
+   * The folder's entries. Fetched when the folder changes, not on the poll: a folder can hold
+   * hundreds of names, and the poll runs ten times a second.
+   */
+  let playlist = $state<PlaylistEntry[]>([]);
+  /** The one loader menu on this lane: open shows "file or folder", a pick closes it. */
+  let loaderOpen = $state(false);
+
+  // The menu floats over the lane below, so it must not stay open once the pointer goes elsewhere:
+  // a `<details>` only closes when its own summary is clicked.
+  $effect(() => {
+    if (!loaderOpen) return;
+    const close = (event: PointerEvent) => {
+      const menu = (event.target as Element | null)?.closest?.(".loader");
+      if (!menu) loaderOpen = false;
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  });
+
+  $effect(() => {
+    // The size is part of the key: a preset can point the lane at the same folder with different
+    // contents, and a folder path on its own would leave the old list on screen.
+    const folder = `${track.playlist_folder ?? ""}#${track.playlist_len}`;
+    if (!track.playlist_folder) {
+      playlist = [];
+      return;
+    }
+    let stale = false;
+    void api
+      .trackPlaylist(track.slot)
+      .then((view) => {
+        if (!stale) playlist = view.entries;
+      })
+      .catch(() => {
+        if (!stale) playlist = [];
+      });
+    return () => {
+      stale = true;
+    };
+  });
 
   /** Waveform envelope, fetched once per file: the 100 ms view poll stays small. */
   let peaks = $state<number[] | null>(null);
@@ -97,6 +144,19 @@
       fadeEcho = null;
     }
   });
+
+  /**
+   * Live values while a slider is being dragged.
+   *
+   * A drag fires `input` at display rate; following each one with a `mixer_view` would do sixty
+   * polls a second instead of ten, for values the poll brings back anyway (this is what the fade
+   * sliders have always done). The echo keeps the thumb under the pointer, and `change` — the
+   * pointer being released — hands the slider back to the poll.
+   */
+  let gainEcho = $state<number | null>(null);
+  let curveEcho = $state<number | null>(null);
+  const shownGain = $derived(gainEcho ?? track.gain_db);
+  const shownCurve = $derived(curveEcho ?? track.curve_amount);
 
   /** Typed playhead field: mirrors the poll unless the user is editing it. */
   let seekText = $state("0:00");
@@ -173,6 +233,7 @@
       pause: "Pause",
       start: "Start",
       wait: "Wait",
+      switchTo: "SwitchTo",
     };
     const target = map[kind];
     if (target) placeOnTrack(target, ms);
@@ -273,6 +334,7 @@
   <MarkerLadder
     {track}
     {slots}
+    {playlist}
     onChange={onChange}
     onError={onError}
     onPreview={(ms) => (previewMs = ms)}
@@ -297,10 +359,14 @@
         min="-60"
         max="12"
         step="0.5"
-        value={track.gain_db}
+        value={shownGain}
         disabled={!track.loaded}
-        oninput={(event) =>
-          run(() => api.setTrackGain(track.slot, Number(event.currentTarget.value)))}
+        oninput={(event) => {
+          const value = Number(event.currentTarget.value);
+          gainEcho = value;
+          void api.setTrackGain(track.slot, value).catch((err) => onError(String(err)));
+        }}
+        onchange={() => (gainEcho = null)}
       />
     </label>
 
@@ -352,10 +418,14 @@
           min="0"
           max="1"
           step="0.05"
-          value={track.curve_amount}
+          value={shownCurve}
           disabled={!track.loaded}
-          oninput={(event) =>
-            run(() => api.setTrackCurveAmount(track.slot, Number(event.currentTarget.value)))}
+          oninput={(event) => {
+            const value = Number(event.currentTarget.value);
+            curveEcho = value;
+            void api.setTrackCurveAmount(track.slot, value).catch((err) => onError(String(err)));
+          }}
+          onchange={() => (curveEcho = null)}
         />
       </label>
     {/if}
@@ -377,19 +447,207 @@
     <button disabled={!track.loaded} onclick={() => run(() => api.restart(track.slot))}>
       ⏮ Restart
     </button>
+    <details class="loader" bind:open={loaderOpen}>
+      <summary title="load a clip, or play this lane through a folder">📂 Load ▾</summary>
+      <div class="choices">
+        <button
+          onclick={() => {
+            loaderOpen = false;
+            onPickFile(track.slot);
+          }}
+        >
+          📄 Choose file…
+        </button>
+        <button
+          title="play this lane through every audio file in a folder"
+          onclick={() => {
+            loaderOpen = false;
+            onPickFolder(track.slot);
+          }}
+        >
+          📁 Play a folder…
+        </button>
+      </div>
+    </details>
     {#if track.loaded}
       <button onclick={() => run(() => api.clearTrack(track.slot))}>✕ Clear</button>
-    {:else}
-      <button onclick={() => onPickFile(track.slot)}>📂 Choose file…</button>
     {/if}
 
     <div class="meter" title="track level">
       <span style={`width: ${meterWidth(track.meter)}`}></span>
     </div>
   </div>
+
+  {#if track.playlist_len > 0}
+    <details class="playlist">
+      <summary>
+        <span class="folder" title={track.playlist_folder ?? ""}>
+          🎵 {headerLabel({ folder: track.playlist_folder, entries: playlist, index: track.playlist_index, autoplay: track.autoplay })}
+        </span>
+        <label class="autoplay" title="start each clip as the playlist moves to it">
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <span onclick={(event) => event.stopPropagation()}>
+            <input
+              type="checkbox"
+              checked={track.autoplay}
+              onchange={(event) =>
+                run(() => api.setTrackAutoplay(track.slot, event.currentTarget.checked))}
+            />
+            autoplay
+          </span>
+        </label>
+      </summary>
+      <ol class="entries">
+        {#each playlist as entry (entry.index)}
+          <li class:current={entry.index === track.playlist_index}>
+            <button
+              title={`play ${entry.name} now`}
+              onclick={() => run(() => api.playPlaylistEntry(track.slot, entry.index))}
+            >
+              {entry.index + 1}. {entry.name}
+            </button>
+          </li>
+        {/each}
+      </ol>
+      {#if atEnd({ index: track.playlist_index, entries: playlist })}
+        <p class="hint">last entry — the playlist stops here. Point the lane at another folder to go on.</p>
+      {/if}
+    </details>
+  {:else if !track.loaded}
+    <p class="hint load-hint">nothing loaded — drop an audio file here, or use 📂 Load</p>
+  {/if}
 </section>
 
 <style>
+  .loader {
+    position: relative;
+  }
+
+  .loader summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 0.28rem 0.6rem;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    background: var(--panel-sunk);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    user-select: none;
+  }
+
+  .loader summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .loader summary:hover,
+  .loader[open] summary {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+
+  .loader .choices {
+    position: absolute;
+    z-index: 5;
+    margin-top: 0.25rem;
+    display: flex;
+    flex-direction: column;
+    min-width: 10rem;
+    padding: 0.25rem;
+    background: var(--panel-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  }
+
+  .loader .choices button {
+    text-align: left;
+    padding: 0.3rem 0.45rem;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    background: none;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .loader .choices button:hover {
+    background: var(--panel-sunk);
+    color: var(--text);
+  }
+
+  .load-hint {
+    margin: 0.4rem 0 0;
+  }
+
+  .playlist {
+    margin-top: 0.45rem;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .playlist summary {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    cursor: pointer;
+    padding: 0.15rem 0;
+    user-select: none;
+  }
+
+  .playlist .folder {
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .playlist .autoplay {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.68rem;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  .playlist .autoplay input {
+    accent-color: var(--accent);
+  }
+
+  .playlist .entries {
+    list-style: none;
+    margin: 0.3rem 0 0;
+    padding: 0.3rem;
+    max-height: 9.5rem;
+    overflow-y: auto;
+    background: var(--panel-sunk);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  .playlist .entries li button {
+    width: 100%;
+    text-align: left;
+    padding: 0.1rem 0.3rem;
+    font-size: 0.72rem;
+    color: var(--text-dim);
+    background: none;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .playlist .entries li button:hover {
+    background: var(--panel-raised);
+    color: var(--text);
+  }
+
+  .playlist .entries li.current button {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
   .lane {
     padding: 0.6rem 0.75rem;
     background: var(--panel);

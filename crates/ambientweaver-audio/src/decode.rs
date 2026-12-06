@@ -9,6 +9,15 @@ use crate::state::MAX_SESSION_BYTES;
 /// Decoded audio is `f32` on every lane, so a clip's cost is frames × channels × this.
 const BYTES_PER_SAMPLE: usize = std::mem::size_of::<f32>();
 
+/// File extensions this decoder handles.
+///
+/// One list, kept next to the crates that decide it: symphonia's default features cover
+/// wav/flac/ogg-vorbis, and `Cargo.toml` adds `mp3`, `isomp4` and `aac`. A playlist picks up exactly
+/// what a lane can decode, so if a feature is ever added, this is where it is announced — otherwise
+/// the format would work when dropped on a lane and be silently skipped inside a folder.
+pub const DECODABLE_EXTENSIONS: [&str; 8] =
+    ["wav", "flac", "ogg", "oga", "mp3", "m4a", "mp4", "aac"];
+
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;

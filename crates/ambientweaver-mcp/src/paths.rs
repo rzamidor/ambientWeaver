@@ -52,6 +52,32 @@ impl PathPolicy {
         &self.roots
     }
 
+    /// The same rule for a **folder**: canonicalised, a directory, and under an allowed root.
+    ///
+    /// A playlist is a folder, so `check` (which insists on a file) cannot serve it; the confinement
+    /// has to be here, or `set_playlist` would be a way to read any directory on the machine.
+    pub fn check_folder(&self, path: &Path) -> Result<PathBuf, String> {
+        let canonical = path
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", path.display()))?;
+        if !canonical.is_dir() {
+            return Err(format!("not a folder: {}", canonical.display()));
+        }
+        if self.roots.iter().any(|root| canonical.starts_with(root)) {
+            Ok(canonical)
+        } else {
+            Err(format!(
+                "folder is outside the allowed roots ({}); set AMBIENTWEAVER_MCP_ROOTS to widen \
+                 access",
+                self.roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+    }
+
     /// Canonicalise `path` and confirm it lives under an allowed root.
     pub fn check(&self, path: &Path) -> Result<PathBuf, String> {
         let canonical = path

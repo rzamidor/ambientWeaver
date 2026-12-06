@@ -8,6 +8,7 @@ This page describes what each part does; the engine's internal rules live in
 - [Lanes](#lanes)
 - [Transport](#transport)
 - [Waveform, fades and seeking](#waveform-fades-and-seeking)
+- [Playlists: a lane that plays a folder](#playlists-a-lane-that-plays-a-folder)
 - [The node ladder](#the-node-ladder)
 - [Node reference](#node-reference)
 - [Presets](#presets)
@@ -49,10 +50,10 @@ Don't confuse it with the `+` under a lane: that one adds a **node** to that lan
 
 | To do this | Do that |
 |---|---|
-| Load a clip | Drop a file onto a lane, or press `📂 Choose file…` on it |
+| Load a clip | Drop a file onto a lane, or press `📂 Load ▾` → `Choose file…` |
 | Load several | Drop several files — they fill successive lanes |
 | Move a lane | Drag it by the `⠿` grip at its left edge onto another lane |
-| Empty a lane | `✕ Clear` on the lane |
+| Empty a lane | `✕ Clear` on the lane — it also forgets the lane's playlist and its node ladder |
 | Rename | The label is the file stem; presets keep it |
 
 Dropping a lane on another **trades places**: audio, gain, curve, fades and the whole node ladder
@@ -85,6 +86,33 @@ and a playhead.
   a node or a fade can be placed where you mean.
 - **Restart** — rewinds the lane and fades it back in from silence.
 
+## Playlists: a lane that plays a folder
+
+A lane can play through a **folder** instead of a single file: press `📂 Load ▾` on the lane and pick
+`Play a folder…`. It then plays the audio files inside it in name order, one after another.
+
+- **The first clip waits for ▶.** Pointing a lane at a folder loads entry 1 and stops there, exactly
+  as a dropped file does. Once the lane is running, each following clip starts on its own.
+- **`autoplay`**, the checkbox in the panel header, is on by default. Unchecked, the playlist still
+  moves on when a clip ends — the next track is loaded — but it waits for ▶ instead of starting. The
+  lane is silent between tracks until you press it, and the list shows which card is queued.
+- **The list** under the lane lists every entry, with the one playing highlighted. Click any entry to
+  jump to it and play it now.
+- **The end is the end.** The last entry stops rather than looping back.
+- **`Loop` repeats the current clip, not the folder.** A looping lane never reaches the end of its
+  clip, so the playlist does not advance while it is on — that is the whole meaning of loop.
+- **The ladder belongs to one clip.** When the playlist moves to another clip, the lane's nodes are
+  erased: their positions describe the clip that just ended. Re-add them per clip, or use `switch to`
+  (below) to shape where a jump lands.
+- **Paths are ordinary absolute paths**, so a folder on another drive or a UNC share
+  (`\\server\share\rain`) works the same as a local one. On Windows the window shows the path without
+  the `\\?\` prefix Windows uses internally, and numbered names sort the way Explorer shows them:
+  `track 2` before `track 10`.
+- **A clip that ends is a swap, not a crossfade.** The old track holds at its end and the new one
+  ramps in from silence, so a boundary cannot click — but it may leave a short gap while the next
+  clip is decoded. ambientWeaver decodes the next entry ahead of time, so in practice the gap is
+  inaudible. To move the mix to another *lane* instead, use `handover`.
+
 ## The node ladder
 
 `+` under a lane opens the node menu, and the lane's ladder appears beneath it: one row per node, and
@@ -112,6 +140,9 @@ Every node is visible on the track: sections (muffle, thin, volume, the pause/st
 bands, and each kind's start as its own coloured line with a diamond handle. A `wait` is drawn as the
 gap it opens.
 
+`switch to` fires **once per clip**, like every other node, and it is a moment: the clip that starts
+there is a new clip, so the whole ladder is erased at that point.
+
 The engine refuses the combinations it cannot obey, and says why:
 
 - two **transport moves** joined with `AND` — `pause AND handover`, `start AND handover`;
@@ -134,6 +165,7 @@ starts the muted section and the crossfade at the same moment.
 | `wait` | Nothing at all — a gap that pushes everything below it later | for |
 | `pause at` | Fades this lane out over N s, then freezes its playhead | over |
 | `start at` | Resumes this lane from where it froze, fading back in over N s | over |
+| `switch to` | Jumps this lane to a chosen entry of its playlist instead of the next one; the list carries on from there. Only offered on a lane that plays a folder | entry |
 
 Two notes that matter:
 

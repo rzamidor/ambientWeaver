@@ -128,7 +128,16 @@ impl Options {
                     .ok_or_else(|| format!("{arg} needs a value\n\n{}", usage()))
             };
             match arg.as_str() {
-                "--seconds" => options.seconds = parse(&value()?, "--seconds")?,
+                "--seconds" => {
+                    let seconds: f64 = parse(&value()?, "--seconds")?;
+                    if seconds < 0.0 {
+                        return Err(format!(
+                            "--seconds is how long to monitor, so it cannot be negative (got {seconds}); \
+                             0 means until Ctrl-C"
+                        ));
+                    }
+                    options.seconds = seconds;
+                }
                 "--gain-db" => options.gain_db = parse(&value()?, "--gain-db")?,
                 "--master-db" => options.master_db = parse(&value()?, "--master-db")?,
                 "--fade-in" => options.fade_in_ms = parse(&value()?, "--fade-in")?,
@@ -342,4 +351,29 @@ fn print_levels(engine: &mut Engine) {
         rms_to_db(view.master_meter),
         if view.playing { "" } else { "  (paused)" }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Options, String> {
+        Options::parse(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn a_negative_monitor_window_is_refused() {
+        // `0` means "until Ctrl-C", which is documented. A negative value is a typo or a variable
+        // that came out wrong, and silently meaning the same thing reads as a hang.
+        let error = parse_args(&["tone", "--seconds", "-1"]).expect_err("refused");
+        assert!(error.contains("cannot be negative"), "{error}");
+        assert!(parse_args(&["tone", "--seconds", "0"]).is_ok());
+        assert!(parse_args(&["tone", "--seconds", "2.5"]).is_ok());
+    }
+
+    #[test]
+    fn a_flag_that_is_not_a_number_says_so() {
+        let error = parse_args(&["tone", "--seconds", "soon"]).expect_err("refused");
+        assert!(error.contains("expects a number"), "{error}");
+    }
 }

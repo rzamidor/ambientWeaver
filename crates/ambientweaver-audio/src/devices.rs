@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,9 @@ pub(crate) fn open_device(spec: Option<&str>) -> Result<cpal::Device, EngineErro
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// With the PipeWire watcher running, a slow re-read only guards against a missed event.
 const WATCHED_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How long to wait before trying to attach the graph watcher again after it went away. Long enough
+/// that a restarting sound server is not hammered, short enough that the next change is followed.
+const WATCHER_RETRY: Duration = Duration::from_secs(30);
 /// Quiet time before acting on a burst of graph events. Plugging in a USB DAC or switching a
 /// Bluetooth profile emits several adds and removes within a few hundred milliseconds.
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -209,9 +212,12 @@ impl DeviceMonitor {
             .name("ambientweaver-devices".to_owned())
             .spawn(move || {
                 let (graph_tx, graph_rx) = mpsc::channel::<Graph>();
-                let mut watching = watch::spawn(graph_tx);
+                // The sender is kept: a sound server that restarts kills the watcher, and the
+                // monitor re-attaches to the same channel below.
+                let mut watching = watch::spawn(graph_tx.clone());
                 let mut graph: Option<Graph> = None;
                 let mut last: Option<OutputDevices> = None;
+                let mut retry_at: Option<Instant> = None;
 
                 // The watcher's first picture of the graph (sinks and default) arrives as a burst
                 // right after it connects; wait for it so the first report is already complete.
@@ -231,6 +237,17 @@ impl DeviceMonitor {
                     }
 
                     if !watching {
+                        // Polling covers the gap; the retry is what makes it a gap rather than the
+                        // rest of the session (restarting PipeWire is a normal thing to do).
+                        if retry_at.is_some_and(|at| Instant::now() >= at) {
+                            retry_at = None;
+                            if watch::spawn(graph_tx.clone()) {
+                                watching = true;
+                                eprintln!("ambientweaver-audio: device watcher re-attached");
+                            } else {
+                                retry_at = Some(Instant::now() + WATCHER_RETRY);
+                            }
+                        }
                         std::thread::sleep(POLL_INTERVAL);
                         continue;
                     }
@@ -244,6 +261,7 @@ impl DeviceMonitor {
                                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                                         watching = false;
+                                        retry_at = Some(Instant::now() + WATCHER_RETRY);
                                         break;
                                     }
                                 }
@@ -253,10 +271,12 @@ impl DeviceMonitor {
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             // The sound server went away or restarted; poll from here on.
                             eprintln!(
-                                "ambientweaver-audio: device watcher stopped, polling instead"
+                                "ambientweaver-audio: device watcher stopped; polling until it can \
+                                 be re-attached"
                             );
                             watching = false;
                             graph = None;
+                            retry_at = Some(Instant::now() + WATCHER_RETRY);
                         }
                     }
                 }

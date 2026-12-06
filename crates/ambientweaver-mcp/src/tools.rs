@@ -208,6 +208,43 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "set_playlist",
+            description: "Play a lane through a folder instead of a single file: its audio files, in \
+                          name order, one after another. The first clip is loaded and left paused. \
+                          Pass null to go back to the file the lane has.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "slot": slot_schema("lane that plays the folder"),
+                    "folder": { "type": ["string", "null"], "description": "absolute path of a folder of audio files, or null to clear the playlist" }
+                },
+                "required": ["slot", "folder"]
+            }),
+        },
+        ToolDefinition {
+            name: "play_playlist_entry",
+            description: "Load one entry of a lane's playlist now and start it, skipping the rest of \
+                          the queue.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "slot": slot_schema("lane with a playlist"),
+                    "index": { "type": "integer", "minimum": 0, "description": "entry number, as list_tracks reports it" }
+                },
+                "required": ["slot", "index"]
+            }),
+        },
+        ToolDefinition {
+            name: "next_clip",
+            description: "Move a lane on to the next entry of its playlist, the same step it takes \
+                          on its own when a clip ends.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "slot": slot_schema("lane with a playlist") },
+                "required": ["slot"]
+            }),
+        },
+        ToolDefinition {
             name: "list_outputs",
             description: "Output devices the mix can play on (each with the id to select it), which \
                           one the system default points to, the device the user chose if any, and \
@@ -249,6 +286,24 @@ struct SlotArgs {
 }
 
 /// Two lanes: the source and the one it trades places with.
+#[derive(Deserialize)]
+struct PlaylistArgs {
+    slot: usize,
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EntryArgs {
+    slot: usize,
+    index: usize,
+}
+
+#[derive(Deserialize)]
+struct SlotOnlyArgs {
+    slot: usize,
+}
+
 #[derive(Deserialize)]
 struct SwapArgs {
     from: usize,
@@ -409,6 +464,18 @@ fn summarize(view: &MixerView) -> Value {
                 "silenced": track.silenced,
                 "position_s": track.position_s,
                 "duration_s": track.duration_s,
+                // A lane pointed at a folder says where in it the lane is; the names are not in
+                // the snapshot (a folder can hold hundreds), the index is what the tools take.
+                "playlist": if track.playlist_len > 0 {
+                    json!({
+                        "folder": track.playlist_folder,
+                        "index": track.playlist_index,
+                        "len": track.playlist_len,
+                        "autoplay": track.autoplay,
+                    })
+                } else {
+                    Value::Null
+                },
                 "level_db": level_db(track.meter),
             }))
             .collect::<Vec<_>>(),
@@ -642,6 +709,39 @@ pub fn call(
             Err(result) => result,
         },
 
+        "set_playlist" => match parse::<PlaylistArgs>(&arguments) {
+            Ok(args) => {
+                let folder = match &args.folder {
+                    Some(folder) => match paths.check_folder(std::path::Path::new(folder)) {
+                        Ok(path) => Some(path.to_string_lossy().into_owned()),
+                        Err(err) => return ToolResult::error(err),
+                    },
+                    None => None,
+                };
+                match api.set_playlist(args.slot, folder) {
+                    Ok(summary) => ToolResult::message(summary),
+                    Err(err) => ToolResult::error(err),
+                }
+            }
+            Err(result) => result,
+        },
+
+        "play_playlist_entry" => match parse::<EntryArgs>(&arguments) {
+            Ok(args) => match api.play_playlist_entry(args.slot, args.index) {
+                Ok(summary) => ToolResult::message(summary),
+                Err(err) => ToolResult::error(err),
+            },
+            Err(result) => result,
+        },
+
+        "next_clip" => match parse::<SlotOnlyArgs>(&arguments) {
+            Ok(args) => match api.next_clip(args.slot) {
+                Ok(summary) => ToolResult::message(summary),
+                Err(err) => ToolResult::error(err),
+            },
+            Err(result) => result,
+        },
+
         "swap_tracks" => match parse::<SwapArgs>(&arguments) {
             Ok(args) => match api.swap_tracks(args.from, args.to) {
                 Ok(()) => ToolResult::message(format!(
@@ -701,6 +801,16 @@ mod tests {
 
     fn call_tool(mixer: &mut FakeMixer, name: &str, arguments: Value) -> ToolResult {
         call(mixer, &PathPolicy::deny_all(), name, arguments)
+    }
+
+    /// The same, with a policy that allows something (playlists are checked like files are).
+    fn call_with(
+        mixer: &mut FakeMixer,
+        paths: &PathPolicy,
+        name: &str,
+        arguments: Value,
+    ) -> ToolResult {
+        call(mixer, paths, name, arguments)
     }
 
     #[test]
@@ -916,6 +1026,54 @@ mod tests {
         );
         assert!(bad.is_error);
         assert!(bad.text.contains("unknown curve"), "{}", bad.text);
+    }
+
+    #[test]
+    fn set_playlist_is_confined_to_the_allowed_roots() {
+        let mut mixer = FakeMixer::with_track(0);
+        let outside = std::env::temp_dir();
+        let policy = crate::paths::PathPolicy::deny_all();
+        let call = |mixer: &mut FakeMixer, folder: &str| {
+            call_with(
+                mixer,
+                &policy,
+                "set_playlist",
+                json!({ "slot": 0, "folder": folder }),
+            )
+        };
+        let outside = outside.to_string_lossy().into_owned();
+        let refused = call(&mut mixer, &outside);
+        assert!(refused.is_error, "a folder outside the roots is refused");
+    }
+
+    #[test]
+    fn the_playlist_tools_move_a_lane_through_its_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("ambientweaver-mcp-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut mixer = FakeMixer::with_track(0);
+        let policy = crate::paths::PathPolicy::from_roots([dir.clone()]);
+        let folder = dir.to_string_lossy().into_owned();
+
+        let set = call_with(
+            &mut mixer,
+            &policy,
+            "set_playlist",
+            json!({ "slot": 0, "folder": folder }),
+        );
+        assert!(!set.is_error, "{}", set.text);
+        assert!(set.text.contains("3 files"), "{}", set.text);
+
+        let next = call_with(&mut mixer, &policy, "next_clip", json!({ "slot": 0 }));
+        assert!(!next.is_error, "{}", next.text);
+        assert!(next.text.contains("entry 1"), "{}", next.text);
+
+        // At the last entry there is nowhere to go, and the tool says so.
+        let _ = call_with(&mut mixer, &policy, "next_clip", json!({ "slot": 0 }));
+        let past = call_with(&mut mixer, &policy, "next_clip", json!({ "slot": 0 }));
+        assert!(past.is_error, "{}", past.text);
+        assert!(past.text.contains("last entry"), "{}", past.text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

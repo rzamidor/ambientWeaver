@@ -698,6 +698,21 @@ impl TrackParams {
         (self.source_frames() as f64 * 1_000.0 / f64::from(rate)) as f32
     }
 
+    /// Put the playhead where a test needs it. The audio thread owns this in a real session.
+    #[cfg(test)]
+    pub(crate) fn set_position_frames(&self, frames: u64) {
+        self.position.store(frames, Ordering::Relaxed);
+    }
+
+    /// Whether the playhead sits on the clip's last frame.
+    ///
+    /// The audio thread holds it there when a clip runs out (a looping lane never gets here), so
+    /// this is how the control side notices that a playlist owes the lane its next entry.
+    pub fn at_clip_end(&self) -> bool {
+        let frames = self.source_frames();
+        frames > 0 && self.position.load(Ordering::Relaxed) as f64 + 1.0 >= frames as f64
+    }
+
     /// Playhead in seconds of source material (for progress display and seeking).
     pub fn position_s(&self) -> f64 {
         let rate = self.source_rate().max(1) as f64;
@@ -839,6 +854,11 @@ impl MixerShared {
                         // Waits and the chain itself are control-thread data; `Engine::view`
                         // fills them in.
                         wait_spans: Vec::new(),
+                        switch_at_ms: 0.0,
+                        playlist_folder: None,
+                        playlist_len: 0,
+                        playlist_index: 0,
+                        autoplay: true,
                         markers: Vec::new(),
                         playing: track.playing(),
                         load_id: 0,
@@ -906,6 +926,16 @@ pub struct TrackView {
     /// Waits may repeat, so this is a list rather than a pair of atomics; the control thread fills
     /// it in from the chain (the audio thread never needs it).
     pub wait_spans: Vec<[f32; 2]>,
+    /// Where the lane's `switch to` node lands in the clip (0 = none). A moment, not a section.
+    pub switch_at_ms: f32,
+    /// The folder this lane plays through, when it has a playlist. The names themselves arrive from
+    /// `Engine::playlist(slot)` rather than on every poll: a folder can hold hundreds of files.
+    pub playlist_folder: Option<String>,
+    pub playlist_len: usize,
+    /// Which entry of that folder is loaded now.
+    pub playlist_index: usize,
+    /// Whether an advance starts the clip it loads (see the playlist spec in `docs/ROADMAP.md`).
+    pub autoplay: bool,
     /// The marker chain, in the order the window lists it. Filled in by the control thread; the
     /// fields above hold the resolved milliseconds the audio thread reads.
     pub markers: Vec<crate::engine::MarkerSpec>,

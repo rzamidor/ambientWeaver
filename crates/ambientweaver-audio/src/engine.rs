@@ -77,6 +77,24 @@ pub enum Command {
     Swap { a: usize, b: usize },
 }
 
+/// Why a lane is owed a new clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdvanceReason {
+    /// The clip ran out.
+    ClipEnd,
+    /// A `switch to` node was reached.
+    Switch,
+}
+
+/// A lane that should move to another entry of its playlist now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueAdvance {
+    pub slot: usize,
+    pub index: usize,
+    pub path: PathBuf,
+    pub reason: AdvanceReason,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub name: String,
@@ -195,8 +213,20 @@ pub fn test_tone(sample_rate: u32, channels: u16, seconds: f64) -> TrackAudio {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackDoc {
     pub slot: usize,
+    /// The clip loaded now — which is, for a playlist lane, the entry `playlist_index` names.
     #[serde(default)]
     pub file: Option<String>,
+    /// The folder this lane plays through, and the entries in play order. Empty for a single file,
+    /// so a preset written before playlists existed still describes its lane exactly.
+    #[serde(default)]
+    pub playlist_folder: Option<String>,
+    #[serde(default)]
+    pub playlist: Vec<String>,
+    #[serde(default)]
+    pub playlist_index: usize,
+    /// Whether an advance starts the clip it loads. Absent in older presets, where it was true.
+    #[serde(default = "default_autoplay")]
+    pub autoplay: bool,
     #[serde(default)]
     pub label: Option<String>,
     pub gain_db: f32,
@@ -281,6 +311,10 @@ pub enum MarkerKind {
     Thin,
     /// Move this lane's gain to `db` at its own time, over its own fade.
     Volume,
+    /// Jump this lane to another entry of its playlist instead of the next one. A control node: it
+    /// makes no sound, and it only means anything on a lane that plays a folder. Fires once per
+    /// clip, and the lane's chain is erased when the clip it jumps to starts.
+    SwitchTo,
 }
 
 impl MarkerKind {
@@ -341,6 +375,9 @@ pub struct MarkerSpec {
     /// Handover: the lane it hands over to (`None` = the next loaded lane).
     #[serde(default)]
     pub target: Option<usize>,
+    /// Switch to: the playlist entry to jump to (`None` = the first one).
+    #[serde(default)]
+    pub entry: Option<usize>,
     /// Volume node: the level it lands on, in dB.
     #[serde(default)]
     pub db: f32,
@@ -362,6 +399,118 @@ struct LaneInfo {
     load_id: u32,
 }
 
+/// Audio files in `folder`, in the order a playlist plays them.
+///
+/// By name, case-insensitively, skipping dotfiles and anything that is not audio. Numbers sort as
+/// numbers (`track 2` before `track 10`), which is what Explorer, Nautilus and Dolphin show.
+///
+/// Windows' *hidden attribute* is not consulted — a hidden file is still listed, because the only
+/// portable test is a leading dot and adding a `cfg(windows)` metadata read is not worth it.
+pub fn audio_files_in(folder: &Path) -> Result<Vec<PathBuf>, EngineError> {
+    let listing = std::fs::read_dir(folder).map_err(|err| {
+        EngineError::InvalidRequest(format!("cannot read {}: {err}", folder.display()))
+    })?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in listing.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let audio = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                crate::decode::DECODABLE_EXTENSIONS
+                    .contains(&extension.to_ascii_lowercase().as_str())
+            });
+        if audio && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| sort_key(&name.to_string_lossy()))
+            .unwrap_or_default()
+    });
+    Ok(files)
+}
+
+/// A name as a sort key: lower-cased, with each run of digits zero-padded.
+///
+/// `track 2` has to come before `track 10` — plain string order puts ten first, and every file
+/// manager (Explorer, Nautilus, Dolphin) shows the numbered order instead. Padding to ten digits
+/// makes a plain `sort` do it, with no comparator to get wrong.
+fn sort_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len() + 8);
+    let mut digits = String::new();
+    for character in name.chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+            continue;
+        }
+        if !digits.is_empty() {
+            key.push_str(&format!("{digits:0>10}"));
+            digits.clear();
+        }
+        key.push(character.to_ascii_lowercase());
+    }
+    if !digits.is_empty() {
+        key.push_str(&format!("{digits:0>10}"));
+    }
+    key
+}
+
+/// A path as a person writes it.
+///
+/// `canonicalize` returns a `\\?\` verbatim path on Windows — right for the file APIs (it is what
+/// lifts the 260-character limit), wrong for a window or a preset. Everything shown or stored as
+/// text goes through here; everything opened stays canonical.
+pub fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
+/// A folder a lane plays through: one clip after another, in name order.
+///
+/// The lane holds one decoded clip at a time (the session memory budget is shared by all sixteen),
+/// so an entry here is a path, and the clip the lane is playing now is the one in its `Slot`. The
+/// lookahead that makes a boundary gapless lives in the app, which decodes off the engine lock.
+#[derive(Debug, Clone)]
+struct Playlist {
+    folder: Option<PathBuf>,
+    entries: Vec<PathBuf>,
+    /// Which entry is loaded in the lane now.
+    index: usize,
+    /// Whether an advance starts the clip it loads. The first clip always waits for ▶.
+    autoplay: bool,
+    /// Set when this clip's `switch to` node has fired, so it fires once per clip.
+    switched: bool,
+}
+
+impl Playlist {
+    fn new() -> Self {
+        Self {
+            folder: None,
+            entries: Vec::new(),
+            index: 0,
+            autoplay: true,
+            switched: false,
+        }
+    }
+
+    /// Whether the lane has a folder at all — one file in it still counts, the panel has to show.
+    fn is_active(&self) -> bool {
+        self.folder.is_some()
+    }
+}
+
 /// Handle to the running mixer. Every setter is an atomic write, so the Tauri command layer
 /// can call these without ever blocking audio.
 pub struct Engine {
@@ -372,6 +521,8 @@ pub struct Engine {
     /// The marker chain per lane, in the order the window lists it. The atomics hold the resolved
     /// milliseconds; this is the recipe they were resolved from, and what presets store.
     markers: [Vec<MarkerSpec>; MAX_TRACKS],
+    /// The folder each lane plays through, when it was pointed at one instead of a file.
+    playlists: [Playlist; MAX_TRACKS],
     /// Waveform envelope per lane, taken from the decoded clip for the window to draw.
     peaks: [Option<std::sync::Arc<[f32]>>; MAX_TRACKS],
     /// Source of `LaneInfo::load_id`.
@@ -415,6 +566,7 @@ impl Engine {
             recycled_rx,
             lanes: std::array::from_fn(|_| None),
             markers: std::array::from_fn(|_| Vec::new()),
+            playlists: std::array::from_fn(|_| Playlist::new()),
             peaks: std::array::from_fn(|_| None),
             load_seq: 0,
             decoded_bytes: [0; MAX_TRACKS],
@@ -525,6 +677,7 @@ impl Engine {
             recycled_rx,
             lanes: std::array::from_fn(|_| None),
             markers: std::array::from_fn(|_| Vec::new()),
+            playlists: std::array::from_fn(|_| Playlist::new()),
             peaks: std::array::from_fn(|_| None),
             load_seq: 0,
             decoded_bytes: [0; MAX_TRACKS],
@@ -659,6 +812,7 @@ impl Engine {
         // would fire the moment the lane is refilled, and a "playing" or "silenced" flag would
         // describe a lane that no longer has a sound to make.
         self.markers[slot].clear();
+        self.playlists[slot] = Playlist::new();
         params.clear_markers();
         params.set_playing(false);
         params.set_silenced(false);
@@ -684,9 +838,243 @@ impl Engine {
             .map_err(|_| EngineError::CommandQueueFull)?;
         self.lanes.swap(a, b);
         self.markers.swap(a, b);
+        self.playlists.swap(a, b);
         self.peaks.swap(a, b);
         self.decoded_bytes.swap(a, b);
         Ok(())
+    }
+
+    /// Point a lane at a folder, reading the listing here.
+    ///
+    /// **Tests only.** The app scans the folder once and calls [`Engine::set_playlist_entries`];
+    /// two reads of the same directory can disagree (a file added between them), and then the clip
+    /// that was loaded is not the entry the list names.
+    #[cfg(test)]
+    pub fn set_playlist_folder(
+        &mut self,
+        slot: usize,
+        folder: Option<PathBuf>,
+    ) -> Result<Vec<PathBuf>, EngineError> {
+        match &folder {
+            Some(folder) => {
+                let entries = audio_files_in(folder)?;
+                self.set_playlist_entries(slot, folder.clone(), entries.clone())?;
+                Ok(entries)
+            }
+            None => {
+                self.set_playlist_entries(slot, PathBuf::new(), Vec::new())?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Point a lane at a folder whose listing the caller already has.
+    ///
+    /// An empty list clears the playlist. `autoplay` survives, because it is the lane's setting and
+    /// not the folder's.
+    pub fn set_playlist_entries(
+        &mut self,
+        slot: usize,
+        folder: PathBuf,
+        entries: Vec<PathBuf>,
+    ) -> Result<(), EngineError> {
+        check_slot(slot)?;
+        if entries.is_empty() {
+            if folder.as_os_str().is_empty() {
+                // The folder goes, the lane keeps its own setting: clearing a playlist must not
+                // quietly switch autoplay back on.
+                let autoplay = self.playlists[slot].autoplay;
+                self.playlists[slot] = Playlist {
+                    autoplay,
+                    ..Playlist::new()
+                };
+                return Ok(());
+            }
+            return Err(EngineError::InvalidRequest(format!(
+                "no audio files in {}",
+                folder.display()
+            )));
+        }
+        let autoplay = self.playlists[slot].autoplay;
+        self.playlists[slot] = Playlist {
+            folder: Some(folder),
+            entries,
+            index: 0,
+            autoplay,
+            switched: false,
+        };
+        Ok(())
+    }
+
+    /// The folder this lane plays through, and its entries in play order.
+    pub fn playlist(&self, slot: usize) -> Result<(Option<PathBuf>, Vec<PathBuf>), EngineError> {
+        check_slot(slot)?;
+        let playlist = &self.playlists[slot];
+        Ok((playlist.folder.clone(), playlist.entries.clone()))
+    }
+
+    /// Whether an advance starts the clip it loads. The first clip of a folder always waits for ▶.
+    pub fn autoplay(&self, slot: usize) -> Result<bool, EngineError> {
+        check_slot(slot)?;
+        Ok(self.playlists[slot].autoplay)
+    }
+
+    pub fn set_autoplay(&mut self, slot: usize, autoplay: bool) -> Result<(), EngineError> {
+        check_slot(slot)?;
+        self.playlists[slot].autoplay = autoplay;
+        Ok(())
+    }
+
+    /// Load one entry of the lane's playlist.
+    ///
+    /// This is the single path both the first clip and every later one take (the window clicking an
+    /// entry, an advance, a `switch to`, a preset recall). It erases the lane's node chain: the
+    /// ladder is a recipe for one clip, and its positions mean nothing on the next one.
+    pub fn load_playlist_entry(
+        &mut self,
+        slot: usize,
+        index: usize,
+        path: &Path,
+        audio: TrackAudio,
+    ) -> Result<(), EngineError> {
+        check_slot(slot)?;
+        if index >= self.playlists[slot].entries.len() {
+            return Err(EngineError::InvalidRequest(format!(
+                "playlist entry {index} is past the end of the list"
+            )));
+        }
+        self.load_decoded(slot, path, audio)?;
+        self.playlists[slot].index = index;
+        self.playlists[slot].switched = false;
+        self.markers[slot].clear();
+        self.shared.track(slot).clear_markers();
+        Ok(())
+    }
+
+    /// Move the lane on to `index` and, with autoplay on, start it.
+    ///
+    /// Loading always pauses the lane (a fresh clip waits for its own play button), so a playlist
+    /// advance has to say so explicitly — and must not, when the lane has autoplay switched off.
+    pub fn advance_to(
+        &mut self,
+        slot: usize,
+        index: usize,
+        path: &Path,
+        audio: TrackAudio,
+    ) -> Result<(), EngineError> {
+        let autoplay = self.playlists[slot].autoplay;
+        self.load_playlist_entry(slot, index, path, audio)?;
+        if autoplay {
+            self.shared.track(slot).set_playing(true);
+        }
+        Ok(())
+    }
+
+    /// The entry this lane should move to now, if any.
+    ///
+    /// Two things ask for one: the clip ran out (the playhead sits on its last frame), or a
+    /// `switch to` node has been reached. Reported once — the switch is marked as fired here, and a
+    /// clip end can only be reported while the lane is playing, which it stops doing once the next
+    /// clip is loaded and paused.
+    pub fn due_advance(&mut self, slot: usize) -> Result<Option<DueAdvance>, EngineError> {
+        check_slot(slot)?;
+        let params = self.shared.track(slot);
+        let (active, count, index, switched) = {
+            let playlist = &self.playlists[slot];
+            (
+                playlist.is_active(),
+                playlist.entries.len(),
+                playlist.index,
+                playlist.switched,
+            )
+        };
+        if !active || count < 2 || params.source_frames() == 0 || !params.playing() {
+            return Ok(None);
+        }
+        let position_ms = (params.position_s() * 1_000.0) as f32;
+
+        // A switch node wins over the end of the clip: it is a jump the user asked for.
+        if !switched && let Some(entry) = self.switch_target(slot, position_ms) {
+            self.playlists[slot].switched = true;
+            let index = entry.min(count - 1);
+            let path = self.playlists[slot].entries[index].clone();
+            return Ok(Some(DueAdvance {
+                slot,
+                index,
+                path,
+                reason: AdvanceReason::Switch,
+            }));
+        }
+
+        let next = index + 1;
+        if params.at_clip_end() && next < count {
+            let path = self.playlists[slot].entries[next].clone();
+            return Ok(Some(DueAdvance {
+                slot,
+                index: next,
+                path,
+                reason: AdvanceReason::ClipEnd,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Every lane that owes its playlist a new clip right now, in slot order.
+    ///
+    /// `due_advance` only fails for a slot out of range, which the loop cannot produce, so there is
+    /// nothing to report here.
+    pub fn due_advances(&mut self) -> Vec<DueAdvance> {
+        let mut due = Vec::new();
+        for slot in 0..MAX_TRACKS {
+            if let Ok(Some(advance)) = self.due_advance(slot) {
+                due.push(advance);
+            }
+        }
+        due
+    }
+
+    /// The entry a `switch to` node asks for, once its position has been reached.
+    fn switch_target(&self, slot: usize, position_ms: f32) -> Option<usize> {
+        let chain = &self.markers[slot];
+        let spec = chain
+            .iter()
+            .find(|marker| marker.kind == MarkerKind::SwitchTo)?;
+        let resolved = self
+            .resolve_markers(slot)
+            .into_iter()
+            .find(|marker| marker.kind == MarkerKind::SwitchTo)?;
+        (position_ms + 1.0 >= resolved.start_ms).then(|| spec.entry.unwrap_or(0))
+    }
+
+    /// Seconds left before this lane's clip runs out, for a caller that wants a lookahead.
+    ///
+    /// Zero for a slot that is not a lane: like every other accessor here, an out-of-range slot is
+    /// an answer, never a panic (the release build aborts on one).
+    pub fn remaining_s(&self, slot: usize) -> f64 {
+        if slot >= MAX_TRACKS {
+            return 0.0;
+        }
+        let params = self.shared.track(slot);
+        if params.source_frames() == 0 || !params.playing() {
+            return 0.0;
+        }
+        let total = params.source_frames() as f64 / f64::from(params.source_rate().max(1));
+        (total - params.position_s()).max(0.0)
+    }
+
+    /// The next entry the lane would play after `index`, for a lookahead that wants to decode ahead.
+    ///
+    /// `None` for a slot that is not a lane, for the same reason as [`Engine::remaining_s`].
+    pub fn next_entry(&self, slot: usize, index: usize) -> Option<PathBuf> {
+        let playlist = self.playlists.get(slot)?;
+        let next = index + 1;
+        (next < playlist.entries.len()).then(|| playlist.entries[next].clone())
+    }
+
+    /// Decoded bytes the session could still take.
+    pub fn session_room(&self) -> usize {
+        let held: usize = self.decoded_bytes.iter().sum();
+        self.session_bytes.saturating_sub(held)
     }
 
     /// Start or stop the whole session. Lanes follow, so "play all" can never leave a lane paused
@@ -838,9 +1226,9 @@ impl Engine {
             .max(0.0);
             let end_ms = match marker.kind {
                 MarkerKind::Duck if marker.len_ms <= 0.0 => clip_ms.max(start_ms),
-                // Pause and start are moments, not stretches: whatever is chained with THEN after
-                // one of them lands at the same instant.
-                MarkerKind::Pause | MarkerKind::Start => start_ms,
+                // Pause, start and switch are moments, not stretches: whatever is chained with
+                // THEN after one of them lands at the same instant.
+                MarkerKind::Pause | MarkerKind::Start | MarkerKind::SwitchTo => start_ms,
                 // A wait, a muffle or thin section, a volume fade and a crossfade all last exactly
                 // as long as asked.
                 _ => start_ms + marker.len_ms,
@@ -1175,18 +1563,39 @@ impl Engine {
         for track in &mut view.tracks {
             track.markers = self.markers[track.slot].clone();
             // The gaps the ladder's wait nodes make, in clip milliseconds, for the track to draw.
-            track.wait_spans = self
+            // The window reads 0 as "no node" — it is how the atomics spell it — so a node at the
+            // very start is published one millisecond in, exactly as `apply_markers` writes it.
+            // Without this a `switch to` at 0:00 (where a fresh node lands) had no line to draw.
+            let resolved: Vec<ResolvedMarker> = self
                 .resolve_markers(track.slot)
                 .into_iter()
+                .map(|marker| {
+                    let start_ms = marker.start_ms.max(1.0);
+                    let nudged = start_ms - marker.start_ms;
+                    ResolvedMarker {
+                        kind: marker.kind,
+                        start_ms,
+                        end_ms: marker.end_ms + nudged,
+                    }
+                })
+                .collect();
+            track.wait_spans = resolved
+                .iter()
                 .filter(|marker| marker.kind == MarkerKind::Wait)
                 .map(|marker| [marker.start_ms, marker.end_ms])
                 .collect();
+            track.switch_at_ms = resolved
+                .iter()
+                .find(|marker| marker.kind == MarkerKind::SwitchTo)
+                .map_or(0.0, |marker| marker.start_ms);
+            let playlist = &self.playlists[track.slot];
+            track.playlist_folder = playlist.folder.as_ref().map(|folder| display_path(folder));
+            track.playlist_len = playlist.entries.len();
+            track.playlist_index = playlist.index;
+            track.autoplay = playlist.autoplay;
             if let Some(info) = &self.lanes[track.slot] {
                 track.label = Some(info.label.clone());
-                track.file = info
-                    .file
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned());
+                track.file = info.file.as_ref().map(|path| display_path(path));
                 track.load_id = info.load_id;
             }
         }
@@ -1210,9 +1619,21 @@ impl Engine {
                     let (pause_at_ms, start_at_ms) = params.transport_nodes();
                     let (thin_at_ms, thin_len_ms, thin_amount) = params.thin();
                     let (volume_at_ms, volume_fade_ms, volume_db) = params.volume();
+                    let playlist = &self.playlists[slot];
                     Some(TrackDoc {
                         slot,
                         file: Some(file.to_string_lossy().into_owned()),
+                        playlist_folder: playlist
+                            .folder
+                            .as_ref()
+                            .map(|folder| folder.to_string_lossy().into_owned()),
+                        playlist: playlist
+                            .entries
+                            .iter()
+                            .map(|entry| entry.to_string_lossy().into_owned())
+                            .collect(),
+                        playlist_index: playlist.index,
+                        autoplay: playlist.autoplay,
                         label: Some(info.label.clone()),
                         gain_db: params.gain_db(),
                         ramp_ms: params.ramp_ms(),
@@ -1337,6 +1758,39 @@ impl Engine {
                 warnings.push(format!("track {}: {err}", doc.slot));
             }
 
+            // The playlist comes back before the clip, so the entry loaded below is the one the
+            // file names and the panel shows the folder it came from.
+            if !doc.playlist.is_empty() {
+                let entries: Vec<PathBuf> = doc.playlist.iter().map(PathBuf::from).collect();
+                let folder = doc.playlist_folder.as_ref().map(PathBuf::from);
+                // The clip that plays decides which entry is current: a preset whose index and file
+                // disagree (hand-edited, or a folder that lost files) must not leave the panel
+                // pointing at one card while another plays. Past the end, it lands on the last one.
+                let index = doc
+                    .file
+                    .as_deref()
+                    .and_then(|file| {
+                        entries
+                            .iter()
+                            .position(|entry| entry.as_path() == Path::new(file))
+                    })
+                    .unwrap_or_else(|| doc.playlist_index.min(entries.len() - 1));
+                self.playlists[doc.slot] = Playlist {
+                    folder,
+                    entries,
+                    index,
+                    autoplay: doc.autoplay,
+                    switched: false,
+                };
+                // A playlist whose files are all gone is noise in the panel: say so, keep the clip.
+                if !doc.playlist.iter().any(|entry| Path::new(entry).is_file()) {
+                    warnings.push(format!(
+                        "track {}: none of its playlist files are there any more",
+                        doc.slot
+                    ));
+                }
+            }
+
             // A lane without a file only carries parameters; nothing to load.
             if let Some(file) = &doc.file {
                 let path = PathBuf::from(file);
@@ -1426,6 +1880,11 @@ fn next_loaded_lane(shared: &MixerShared, from: usize) -> Option<usize> {
     (from + 1..MAX_TRACKS).find(|slot| shared.track(*slot).source_frames() > 0)
 }
 
+/// Playlists default to autoplay: a folder that needs a click per track is not a playlist.
+fn default_autoplay() -> bool {
+    true
+}
+
 /// Presets written before the custom curve existed are a straight line, not "quick".
 fn default_curve_amount() -> f32 {
     crate::state::DEFAULT_CURVE_AMOUNT
@@ -1442,6 +1901,7 @@ fn empty_spec() -> MarkerSpec {
         ramp_ms: 0.0,
         amount: 0.0,
         target: None,
+        entry: None,
         db: 0.0,
     }
 }
@@ -1457,6 +1917,7 @@ fn kind_label(kind: MarkerKind) -> &'static str {
         MarkerKind::Start => "a start",
         MarkerKind::Thin => "a thin",
         MarkerKind::Volume => "a volume",
+        MarkerKind::SwitchTo => "a switch to",
     }
 }
 
@@ -1478,6 +1939,7 @@ fn normalize_markers(markers: Vec<MarkerSpec>) -> Vec<MarkerSpec> {
                 ramp_ms: 0.0,
                 amount: 0.0,
                 target: None,
+                entry: None,
                 db: 0.0,
             });
         }
@@ -1502,6 +1964,7 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             ramp_ms: 0.0,
             amount: doc.muffle_amount,
             target: None,
+            entry: None,
             db: 0.0,
         });
     }
@@ -1515,6 +1978,7 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             ramp_ms: doc.duck_len_ms,
             amount: 0.0,
             target: None,
+            entry: None,
             db: 0.0,
         });
     }
@@ -1564,6 +2028,7 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             ramp_ms: 0.0,
             amount: 0.0,
             target: doc.handover_slot,
+            entry: None,
             db: 0.0,
         });
     }
@@ -3048,6 +3513,10 @@ mod tests {
         let doc = |slot: usize, file: Option<&std::path::Path>, gain_db: f32| TrackDoc {
             slot,
             file: file.map(|path| path.display().to_string()),
+            playlist_folder: None,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            autoplay: true,
             label: Some(format!("lane {slot}")),
             gain_db,
             ramp_ms: 250.0,
@@ -3224,6 +3693,10 @@ mod tests {
         let doc = TrackDoc {
             slot: 2,
             file: Some("/audio/forest.ogg".to_owned()),
+            playlist_folder: None,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            autoplay: true,
             label: Some("Forest".to_owned()),
             gain_db: -6.0,
             ramp_ms: 500.0,
@@ -3852,6 +4325,7 @@ mod tests {
             ramp_ms: 0.0,
             amount: 0.0,
             target: None,
+            entry: None,
             db: 0.0,
         }
     }
@@ -4211,6 +4685,369 @@ mod tests {
         assert_eq!(engine.recycled_queued(), 0);
     }
 
+    /// A lane playing a folder: entries 0 and 1 loaded in turn, the clock running.
+    fn playlist_engine(name: &str) -> (Engine, std::path::PathBuf) {
+        // One folder per test: they run in parallel and share a process id.
+        let dir = std::env::temp_dir().join(format!(
+            "ambientweaver-playlist-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in [
+            "01 rain.wav",
+            "02 fire.wav",
+            "notes.txt",
+            ".hidden.wav",
+            "03 wind.ogg",
+        ] {
+            crate::decode::test_support::write_wav(&dir.join(name), 48_000, 1, 480);
+        }
+        let mut engine = Engine::headless();
+        let entries = engine
+            .set_playlist_folder(0, Some(dir.clone()))
+            .expect("scan the folder");
+        engine
+            .load_playlist_entry(0, 0, &entries[0], test_tone(48_000, 1, 1.0))
+            .expect("load the first entry");
+        (engine, dir)
+    }
+
+    #[test]
+    fn a_folder_is_scanned_for_audio_only_in_name_order() {
+        let dir = std::env::temp_dir().join(format!("ambientweaver-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in [
+            "b.wav",
+            "A.flac",
+            "c.mp3",
+            "skip.txt",
+            ".hidden.wav",
+            "d.ogg",
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").expect("write");
+        }
+        std::fs::create_dir_all(dir.join("sub.wav")).expect("a directory named like audio");
+        let files = audio_files_in(&dir).expect("scan");
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // Case-insensitive by name, hidden files and non-audio skipped, a directory is not a clip.
+        assert_eq!(names, vec!["A.flac", "b.wav", "c.mp3", "d.ogg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_files_sort_the_way_a_file_manager_shows_them() {
+        let dir = std::env::temp_dir().join(format!("ambientweaver-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in ["Track 10.wav", "track 2.wav", "Track 1.wav", "track 20.wav"] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        let files = audio_files_in(&dir).expect("scan");
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Track 1.wav", "track 2.wav", "Track 10.wav", "track 20.wav"],
+            "two before ten, and case does not decide the order"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verbatim_windows_path_is_shown_without_its_prefix() {
+        // `canonicalize` hands back `\\?\C:\…` on Windows; that is right for the file APIs and
+        // wrong for a header or a preset list.
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Music\rain")),
+            r"C:\Music\rain"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\rain")),
+            r"\\server\share\rain"
+        );
+        // Everywhere else a path is already what it looks like.
+        assert_eq!(display_path(Path::new("/home/you/rain")), "/home/you/rain");
+    }
+
+    #[test]
+    fn pointing_a_lane_at_a_folder_leaves_the_first_clip_paused() {
+        let (mut engine, dir) = playlist_engine("paused-first");
+        let view = &engine.view().tracks[0];
+        assert_eq!(
+            view.playlist_len, 3,
+            "three audio files, the .txt is not one"
+        );
+        assert_eq!(view.playlist_index, 0);
+        assert!(view.playlist_folder.is_some());
+        assert!(view.autoplay, "autoplay is the default");
+        assert!(
+            !view.playing,
+            "the first clip waits for its own play button"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_end_of_a_clip_asks_for_the_next_entry() {
+        let (mut engine, dir) = playlist_engine("clip-end");
+        engine.shared.track(0).set_playing(true);
+        assert_eq!(
+            engine.due_advance(0).expect("due"),
+            None,
+            "mid-clip: nothing"
+        );
+
+        // The playhead is held on the last frame when the clip runs out.
+        engine.shared.track(0).set_position_frames(48_000);
+        let due = engine.due_advance(0).expect("due").expect("an advance");
+        assert_eq!(due.index, 1);
+        assert_eq!(due.reason, AdvanceReason::ClipEnd);
+        assert!(due.path.to_string_lossy().ends_with("02 fire.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_end_of_the_list_stops_instead_of_wrapping() {
+        let (mut engine, dir) = playlist_engine("end-list");
+        let entries = engine.playlist(0).expect("playlist").1;
+        engine
+            .load_playlist_entry(0, 2, &entries[2], test_tone(48_000, 1, 1.0))
+            .expect("last entry");
+        engine.shared.track(0).set_playing(true);
+        engine.shared.track(0).set_position_frames(48_000);
+        assert_eq!(engine.due_advance(0).expect("due"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_switch_node_at_the_very_start_still_shows_on_the_track() {
+        // A fresh node lands at 0:00, and the window reads 0 as "no node": the view has to publish
+        // it 1 ms in or the line is never drawn (the same trap muffle and start have).
+        let (mut engine, dir) = playlist_engine("switch-zero");
+        engine
+            .set_markers(
+                0,
+                vec![MarkerSpec {
+                    entry: Some(1),
+                    ..marker(MarkerKind::SwitchTo, MarkerRelation::At)
+                }],
+            )
+            .expect("a switch node at zero");
+        let lane = &engine.view().tracks[0];
+        assert_eq!(lane.switch_at_ms, 1.0, "published, not spelled as 'none'");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_switch_node_jumps_and_fires_once() {
+        let (mut engine, dir) = playlist_engine("switch-once");
+        engine.shared.track(0).set_playing(true);
+        engine
+            .set_markers(
+                0,
+                vec![MarkerSpec {
+                    at_ms: 500.0,
+                    entry: Some(2),
+                    ..marker(MarkerKind::SwitchTo, MarkerRelation::At)
+                }],
+            )
+            .expect("a switch node");
+
+        assert_eq!(engine.due_advance(0).expect("due"), None, "not reached yet");
+        engine.shared.track(0).set_position_frames(24_500); // 0.51 s
+        let due = engine.due_advance(0).expect("due").expect("a jump");
+        assert_eq!(due.index, 2, "the entry the node names");
+        assert_eq!(due.reason, AdvanceReason::Switch);
+        assert_eq!(
+            engine.due_advance(0).expect("due"),
+            None,
+            "a switch fires once per clip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_advance_autoplays_only_while_the_lane_has_autoplay_on() {
+        let (mut engine, dir) = playlist_engine("autoplay");
+        let entries = engine.playlist(0).expect("playlist").1;
+        engine
+            .advance_to(0, 1, &entries[1], test_tone(48_000, 1, 1.0))
+            .expect("advance");
+        assert!(
+            engine.shared.track(0).playing(),
+            "autoplay starts the clip it loads"
+        );
+
+        engine.set_autoplay(0, false).expect("autoplay off");
+        engine
+            .advance_to(0, 2, &entries[2], test_tone(48_000, 1, 1.0))
+            .expect("advance");
+        assert!(
+            !engine.shared.track(0).playing(),
+            "with autoplay off the clip is loaded and waits for ▶"
+        );
+        assert_eq!(
+            engine.view().tracks[0].playlist_index,
+            2,
+            "but it is loaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_playlist_clip_erases_the_ladder() {
+        let (mut engine, dir) = playlist_engine("chain-erased");
+        engine
+            .set_markers(
+                0,
+                vec![MarkerSpec {
+                    at_ms: 400.0,
+                    len_ms: 300.0,
+                    amount: 0.5,
+                    ..marker(MarkerKind::Muffle, MarkerRelation::At)
+                }],
+            )
+            .expect("a muffle");
+        assert!(!engine.markers(0).expect("chain").is_empty());
+
+        let entries = engine.playlist(0).expect("playlist").1;
+        engine
+            .load_playlist_entry(0, 1, &entries[1], test_tone(48_000, 1, 1.0))
+            .expect("next clip");
+
+        assert!(
+            engine.markers(0).expect("chain").is_empty(),
+            "the ladder belongs to one clip"
+        );
+        assert_eq!(
+            engine.view().tracks[0].muffle_at_ms,
+            0.0,
+            "and so do its atomics"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_playlist_points_at_the_clip_that_plays() {
+        // A preset whose index and file disagree must not leave the panel on one card while another
+        // plays, and an index past the end must not stick.
+        let (engine, dir) = playlist_engine("restore-index");
+        let preset = engine.preset();
+
+        let mut wrong_index = preset.clone();
+        wrong_index.tracks[0].playlist_index = 2;
+        wrong_index.tracks[0].file = Some(preset.tracks[0].playlist[1].clone());
+        let mut restored = Engine::headless();
+        restored.apply_preset(&wrong_index).expect("recall");
+        assert_eq!(
+            restored.view().tracks[0].playlist_index,
+            1,
+            "the clip decides which entry is current"
+        );
+
+        let mut past_the_end = preset.clone();
+        past_the_end.tracks[0].playlist_index = 99;
+        past_the_end.tracks[0].file = None;
+        let mut restored = Engine::headless();
+        restored.apply_preset(&past_the_end).expect("recall");
+        assert_eq!(
+            restored.view().tracks[0].playlist_index,
+            2,
+            "clamped to the last entry, not 99"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_playlist_survives_a_preset_round_trip() {
+        let (mut engine, dir) = playlist_engine("preset-round-trip");
+        let entries = engine.playlist(0).expect("playlist").1;
+        engine
+            .load_playlist_entry(0, 1, &entries[1], test_tone(48_000, 1, 1.0))
+            .expect("second entry");
+        engine.set_autoplay(0, false).expect("autoplay off");
+
+        let preset = engine.preset();
+        let doc = &preset.tracks[0];
+        assert_eq!(doc.playlist.len(), 3);
+        assert_eq!(doc.playlist_index, 1);
+        assert!(!doc.autoplay);
+        assert!(doc.playlist_folder.is_some());
+
+        let mut restored = Engine::headless();
+        restored.apply_preset(&preset).expect("recall");
+        let view = &restored.view().tracks[0];
+        assert_eq!(view.playlist_len, 3);
+        assert_eq!(view.playlist_index, 1);
+        assert!(!view.autoplay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_engine_uses_the_listing_it_is_given_instead_of_reading_the_folder_again() {
+        // The window scans the folder to find the entry to decode, then hands that same list over.
+        // A second read could disagree with it, and then the clip that plays is not the file the
+        // panel says it is.
+        let (mut engine, dir) = playlist_engine("given-listing");
+        let mut entries = engine.playlist(0).expect("playlist").1;
+        entries.push(dir.join("99 added later.wav"));
+        engine
+            .set_playlist_entries(0, dir.clone(), entries.clone())
+            .expect("set from the caller's list");
+        assert_eq!(
+            engine.view().tracks[0].playlist_len,
+            entries.len(),
+            "the caller's list, not a fresh scan of the folder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_a_playlist_keeps_the_lane_autoplay_setting() {
+        // The folder is the playlist's; autoplay is the lane's. Clearing one must not reset the
+        // other, which is what the doc comment promises.
+        let (mut engine, dir) = playlist_engine("clear-keeps-autoplay");
+        engine.set_autoplay(0, false).expect("autoplay off");
+        engine
+            .set_playlist_entries(0, PathBuf::new(), Vec::new())
+            .expect("clear");
+        assert_eq!(
+            engine.view().tracks[0].playlist_len,
+            0,
+            "the folder is gone"
+        );
+        assert!(!engine.autoplay(0).expect("autoplay"), "the setting is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_out_of_range_slot_is_an_answer_not_a_panic() {
+        // The release build aborts on a panic, and these two are public: a caller that forgets to
+        // range-check must get a value, not a dead process.
+        let engine = Engine::headless();
+        assert_eq!(engine.remaining_s(MAX_TRACKS), 0.0);
+        assert_eq!(engine.next_entry(MAX_TRACKS, 0), None);
+        assert_eq!(engine.remaining_s(usize::MAX), 0.0);
+    }
+
+    #[test]
+    fn clearing_a_lane_forgets_its_playlist() {
+        let (mut engine, dir) = playlist_engine("cleared");
+        engine.clear_track(0).expect("clear");
+        let view = &engine.view().tracks[0];
+        assert_eq!(view.playlist_len, 0);
+        assert!(view.playlist_folder.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn play_all_leaves_a_scheduled_lane_to_its_own_start() {
         let mut engine = Engine::headless();
@@ -4380,6 +5217,10 @@ mod tests {
                     tracks: vec![TrackDoc {
                         slot,
                         file: Some(wav.display().to_string()),
+                        playlist_folder: None,
+                        playlist: Vec::new(),
+                        playlist_index: 0,
+                        autoplay: true,
                         label: Some("recalled".to_owned()),
                         gain_db: -3.0,
                         ramp_ms: 250.0,
@@ -4836,6 +5677,10 @@ mod tests {
             tracks: vec![TrackDoc {
                 slot: 0,
                 file: None,
+                playlist_folder: None,
+                playlist: Vec::new(),
+                playlist_index: 0,
+                autoplay: true,
                 label: Some("lane 0".to_owned()),
                 gain_db: 0.0,
                 ramp_ms: 250.0,

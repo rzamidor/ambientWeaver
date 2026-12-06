@@ -15,7 +15,8 @@ export type MarkerKind =
   | "Volume"
   | "Wait"
   | "Pause"
-  | "Start";
+  | "Start"
+  | "SwitchTo";
 
 /**
  * How a node is placed relative to the one above it. "Wait" is what 0.4.0 presets used before the
@@ -38,6 +39,8 @@ export type MarkerSpec = {
   amount: number;
   /** Handover target lane (null = the next loaded lane). */
   target: number | null;
+  /** Switch to: the playlist entry to jump to (null = the first one). */
+  entry: number | null;
   /** Volume node: the level it lands on, in dB. */
   db: number;
 };
@@ -129,6 +132,14 @@ export type TrackView = {
   volume_db: number;
   /** Each wait node's span in the clip, so the track can draw the gaps it makes. */
   wait_spans: [number, number][];
+  /** Where the lane's switch-to node lands in the clip (0 = none). A moment, not a section. */
+  switch_at_ms: number;
+  /** The folder this lane plays through, when it has one. The names come from `track_playlist`. */
+  playlist_folder: string | null;
+  playlist_len: number;
+  playlist_index: number;
+  /** Whether an advance starts the clip it loads. The first clip always waits for ▶. */
+  autoplay: boolean;
   /** The marker chain, in the order the lane lists it; the fields above are its resolved times. */
   markers: MarkerSpec[];
   /** Bumped on every load, so a re-dropped file refetches its waveform. */
@@ -168,4 +179,25 @@ export type MixerView = {
 export const MAX_TRANSITION_SECONDS = 60;
 
 /** Audio file extensions offered by the native file dialog and accepted on drop. */
-export const AUDIO_EXTENSIONS = ["wav", "flac", "mp3", "m4a", "mp4", "ogg", "oga"];
+/**
+ * Extensions the file picker offers.
+ *
+ * Mirrors `DECODABLE_EXTENSIONS` in `crates/ambientweaver-audio/src/decode.rs` exactly: a dialog
+ * hides every file its filter does not name, so a format missing here is a file the user cannot
+ * pick from a lane — while a playlist happily plays it from the same folder.
+ */
+export const AUDIO_EXTENSIONS = ["wav", "flac", "ogg", "oga", "mp3", "m4a", "mp4", "aac"];
+
+/** One entry of a lane's playlist, as the panel lists it. */
+export type PlaylistEntry = {
+  index: number;
+  name: string;
+};
+
+/** The folder a lane plays through: what the panel draws. */
+export type PlaylistView = {
+  folder: string | null;
+  entries: PlaylistEntry[];
+  index: number;
+  autoplay: boolean;
+};

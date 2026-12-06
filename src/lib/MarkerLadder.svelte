@@ -13,12 +13,14 @@
     removeNode,
   } from "$lib/markers";
   import { formatTime, parseSeek } from "$lib/time";
-  import type { MarkerKind, MarkerRelation, MarkerSpec, TrackView } from "$lib/types";
+  import type { MarkerKind, MarkerRelation, MarkerSpec, PlaylistEntry, TrackView } from "$lib/types";
 
   type Props = {
     track: TrackView;
     /** Lanes the window currently shows, for the handover target picker. */
     slots: number[];
+    /** Entries of this lane's playlist, for a `switch to` node. Empty when it has no folder. */
+    playlist: PlaylistEntry[];
     onChange: () => void;
     onError: (message: string) => void;
     /** Ghost the drop position on this lane's waveform while a row is being dragged. */
@@ -27,7 +29,7 @@
     onPlace: (kind: MarkerKind, ms: number) => void;
   };
 
-  let { track, slots, onChange, onError, onPreview, onPlace }: Props = $props();
+  let { track, slots, playlist, onChange, onError, onPreview, onPlace }: Props = $props();
 
   let picking = $state(false);
   /** Row being dragged, and the rung it would drop on. */
@@ -155,7 +157,7 @@
     </button>
     {#if picking}
       <div class="kinds">
-        {#each MARKER_KINDS as kind (kind)}
+        {#each MARKER_KINDS.filter((kind) => kind !== "SwitchTo" || playlist.length > 0) as kind (kind)}
           <button class="kind {kind.toLowerCase()}" title={`add a ${kindLabel(kind)} node`} onclick={() => add(kind)}>
             {kindLabel(kind)}
           </button>
@@ -225,7 +227,25 @@
           </span>
         {/if}
 
-        {#if marker.kind === "Thin"}
+        {#if marker.kind === "SwitchTo"}
+          {#if playlist.length > 0}
+            <label>
+              to
+              <select
+                title="the entry the lane jumps to, instead of the next one"
+                value={String(Math.min(marker.entry ?? 0, playlist.length - 1))}
+                onchange={(event) => patch(index, { entry: Number(event.currentTarget.value) })}
+              >
+                {#each playlist as entry (entry.index)}
+                  <option value={entry.index}>{entry.name}</option>
+                {/each}
+              </select>
+            </label>
+            <span class="hint">the list carries on from there</span>
+          {:else}
+            <span class="hint">point this lane at a folder first — a switch needs a playlist</span>
+          {/if}
+        {:else if marker.kind === "Thin"}
           <label>
             for
             <input
@@ -468,6 +488,11 @@
     border: 1px solid var(--node-start-border);
   }
 
+  .kinds .kind.switchto {
+    color: var(--node-switch);
+    border: 1px solid var(--node-switch-border);
+  }
+
   .kinds .kind.wait {
     color: var(--node-wait);
     border: 1px solid var(--node-wait-border);
@@ -590,6 +615,11 @@
   .markers .tag.chip.start {
     color: var(--node-start);
     border: 1px solid var(--node-start-border);
+  }
+
+  .markers .tag.chip.switchto {
+    color: var(--node-switch);
+    border: 1px solid var(--node-switch-border);
   }
 
   .markers .tag.chip.wait {

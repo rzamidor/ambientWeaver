@@ -12,6 +12,8 @@ use crate::handler::MixerApi;
 pub struct FakeMixer {
     /// Every mutating call in the order it happened, e.g. `gain 0 -6`.
     pub calls: Vec<String>,
+    /// The playlist each lane was pointed at: folder and entry count.
+    pub playlists: Vec<(usize, String, usize)>,
     pub tracks: Vec<TrackView>,
     pub master_gain_db: f32,
     pub playing: bool,
@@ -48,6 +50,11 @@ impl FakeMixer {
             volume_fade_ms: 0.0,
             volume_db: 0.0,
             wait_spans: Vec::new(),
+            switch_at_ms: 0.0,
+            playlist_folder: None,
+            playlist_len: 0,
+            playlist_index: 0,
+            autoplay: true,
             markers: Vec::new(),
             load_id: 1,
             label: Some("forest".to_owned()),
@@ -198,6 +205,54 @@ impl MixerApi for FakeMixer {
         self.calls.push(format!("clear {slot}"));
         self.tracks.retain(|track| track.slot != slot);
         Ok(())
+    }
+
+    fn set_playlist(&mut self, slot: usize, folder: Option<String>) -> Result<String, String> {
+        let folder = folder.ok_or_else(|| "no folder given".to_owned())?;
+        self.check()?;
+        self.calls.push(format!("playlist {slot} {folder}"));
+        // The fake counts three entries for any folder, which is enough to exercise the tools.
+        self.playlists.retain(|(lane, _, _)| *lane != slot);
+        self.playlists.push((slot, folder.clone(), 3));
+        if let Some(track) = self.tracks.iter_mut().find(|track| track.slot == slot) {
+            track.playlist_folder = Some(folder.clone());
+            track.playlist_len = 3;
+            track.playlist_index = 0;
+        }
+        Ok(format!("lane {slot} plays 3 files from {folder}"))
+    }
+
+    fn play_playlist_entry(&mut self, slot: usize, index: usize) -> Result<String, String> {
+        self.check()?;
+        self.calls.push(format!("entry {slot} {index}"));
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.slot == slot)
+            .ok_or_else(|| format!("lane {slot} is empty"))?;
+        if index >= track.playlist_len {
+            return Err(format!(
+                "playlist entry {index} is past the end of the list"
+            ));
+        }
+        track.playlist_index = index;
+        track.playing = true;
+        Ok(format!("lane {slot} plays entry {index}"))
+    }
+
+    fn next_clip(&mut self, slot: usize) -> Result<String, String> {
+        self.check()?;
+        self.calls.push(format!("next {slot}"));
+        let track = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.slot == slot)
+            .ok_or_else(|| format!("lane {slot} is empty"))?;
+        if track.playlist_index + 1 >= track.playlist_len {
+            return Err("the playlist is at its last entry".to_owned());
+        }
+        track.playlist_index += 1;
+        Ok(format!("lane {slot} plays entry {}", track.playlist_index))
     }
 
     fn swap_tracks(&mut self, a: usize, b: usize) -> Result<(), String> {

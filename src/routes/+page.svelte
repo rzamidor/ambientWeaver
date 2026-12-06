@@ -13,6 +13,7 @@
     highestLoadedSlot,
   } from "$lib/lanes";
   import { meterWidth } from "$lib/meters";
+  import { fileName } from "$lib/playlist";
   import {
     OUTPUT_EVENT,
     SYSTEM_DEFAULT,
@@ -237,10 +238,10 @@
     let target: number | null = slot;
     for (const path of paths) {
       if (target === null) break;
-      notice = `loading ${path.split("/").pop()}…`;
+      notice = `loading ${fileName(path)}…`;
       try {
         await api.loadTrack(target, path);
-        notice = `loaded ${path.split("/").pop()} into track ${target + 1}`;
+        notice = `loaded ${fileName(path)} into track ${target + 1}`;
         error = "";
       } catch (err) {
         error = String(err);
@@ -269,6 +270,12 @@
   /** Set while a poll is in flight, so a slow engine lock cannot make them pile up. */
   let polling = false;
 
+  /**
+   * The master fader's live value during a drag: sixty polls a second would be six times the work
+   * of the 10 Hz timer, for a number that timer brings back anyway.
+   */
+  let masterEcho = $state<number | null>(null);
+
   async function refresh() {
     // Opening a device or recalling a preset holds the engine lock for seconds. Without this
     // guard every 100 ms tick would queue another `mixer_view` and they would all land at once
@@ -291,6 +298,9 @@
       await refresh();
     } catch (err) {
       error = String(err);
+      // The notice says what is happening right now. The action did not happen, so the line must
+      // not go on claiming "loading X…" beside the error that explains it.
+      notice = "";
     }
   }
 
@@ -336,12 +346,26 @@
     } catch (err) {
       // The stream did not move; re-read so the picker shows where the mix really is.
       error = String(err);
+      notice = "";
       await loadOutputs();
     }
     // The picker's value is one-way: if the state came back unchanged, Svelte has nothing to write
     // and the element would keep showing the rejected pick. Put it back explicitly.
     if (picker) picker.value = selectedOutput(outputs);
     await refreshStatus();
+  }
+
+  /** Point a lane at a folder: it plays through it, first entry loaded and paused. */
+  async function pickFolder(slot: number) {
+    const folder = await open({ directory: true, multiple: false, title: "Play this lane through a folder" });
+    if (typeof folder !== "string") return;
+    try {
+      await api.setTrackPlaylist(slot, folder);
+      error = "";
+      await refresh();
+    } catch (err) {
+      error = String(err);
+    }
   }
 
   async function pickFile(slot: number) {
@@ -352,10 +376,10 @@
     });
     if (typeof picked === "string") {
       // Decoding a long clip takes a while; say so instead of looking stuck.
-      notice = `loading ${picked.split("/").pop()}…`;
+      notice = `loading ${fileName(picked)}…`;
       await send(async () => {
         await api.loadTrack(slot, picked);
-        notice = `loaded ${picked.split("/").pop()} into track ${slot + 1} — press ▶ to hear it`;
+        notice = `loaded ${fileName(picked)} into track ${slot + 1} — press ▶ to hear it`;
       });
     }
   }
@@ -391,10 +415,14 @@
 
   async function crossfade() {
     const durationMs = crossfadeMs(crossfadeSeconds, MAX_TRANSITION_SECONDS * 1000);
-    await send(() => api.crossfade(crossfadeFrom, crossfadeTo, durationMs));
-    notice = `crossfading track ${crossfadeFrom + 1} → ${crossfadeTo + 1} over ${(
-      durationMs / 1000
-    ).toFixed(1)}s`;
+    // The notice goes inside the action, so a refused crossfade cannot leave "crossfading…" on the
+    // bar beside the error that explains why it did not happen.
+    await send(async () => {
+      await api.crossfade(crossfadeFrom, crossfadeTo, durationMs);
+      notice = `crossfading track ${crossfadeFrom + 1} → ${crossfadeTo + 1} over ${(
+        durationMs / 1000
+      ).toFixed(1)}s`;
+    });
   }
 
 </script>
@@ -465,8 +493,13 @@
         min="-60"
         max="12"
         step="0.5"
-        value={view?.master_gain_db ?? 0}
-        oninput={(event) => send(() => api.setMasterGain(Number(event.currentTarget.value)))}
+        value={masterEcho ?? view?.master_gain_db ?? 0}
+        oninput={(event) => {
+          const value = Number(event.currentTarget.value);
+          masterEcho = value;
+          void api.setMasterGain(value).catch((err) => (error = String(err)));
+        }}
+        onchange={() => (masterEcho = null)}
       />
     </label>
     <div class="meter master-meter" title="master level">
@@ -505,6 +538,7 @@
         onChange={refresh}
         onError={(message) => (error = message)}
         onPickFile={pickFile}
+        onPickFolder={pickFolder}
         onStartMove={startLaneMove}
         slots={lanes}
       />

@@ -3,7 +3,14 @@
 // change rather than keeping its own copy.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { AudioStatus, FadeCurve, MarkerSpec, MixerView, OutputStatus } from "./types";
+import type {
+  AudioStatus,
+  FadeCurve,
+  MarkerSpec,
+  MixerView,
+  OutputStatus,
+  PlaylistView,
+} from "./types";
 
 export const api = {
   audioStatus: () => invoke<AudioStatus>("audio_status"),
@@ -44,6 +51,16 @@ export const api = {
   restart: (slot: number) => invoke("restart_track", { slot }),
   crossfade: (from: number, to: number, durationMs: number) =>
     invoke("crossfade_tracks", { from, to, durationMs }),
+
+  /** Point a lane at a folder (null clears it); the first entry is loaded and left paused. */
+  setTrackPlaylist: (slot: number, folder: string | null) =>
+    invoke<PlaylistView>("set_track_playlist", { slot, folder }),
+  trackPlaylist: (slot: number) => invoke<PlaylistView>("track_playlist", { slot }),
+  /** Load one entry of the lane's playlist now and start it. */
+  playPlaylistEntry: (slot: number, index: number) =>
+    invoke<PlaylistView>("play_track_playlist_entry", { slot, index }),
+  setTrackAutoplay: (slot: number, autoplay: boolean) =>
+    invoke("set_track_autoplay", { slot, autoplay }),
 
   savePreset: (path: string) => invoke("save_preset", { path }),
   /** Returns non-fatal warnings, e.g. files that no longer exist. */

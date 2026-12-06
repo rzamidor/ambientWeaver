@@ -52,7 +52,8 @@
   | "thin"
   | "volume"
   | "pause"
-  | "start";
+  | "start"
+  | "switchTo";
 
   /**
    * Canvas colours, taken from the theme's CSS variables.
@@ -85,6 +86,7 @@
     bandStart: string;
     bandWait: string;
     wait: string;
+    switchTo: string;
     ring: string;
     accent: string;
     playhead: string;
@@ -124,6 +126,7 @@
       bandStart: read("--band-start", "rgba(61, 220, 132, 0.16)"),
       bandWait: read("--band-wait", "rgba(154, 160, 166, 0.14)"),
       wait: read("--node-wait", "#9aa0a6"),
+      switchTo: read("--node-switch", "#f472b6"),
       ring: read("--text", "#e8eaed"),
       accent: read("--accent", "#6ea8fe"),
       playhead: read("--text", "#e8eaed"),
@@ -145,8 +148,8 @@
     return () => query.removeEventListener("change", flip);
   });
 
-  // Tall enough for nine rows (the last sits at y=69) with room for its grip.
-  const HEIGHT = 80;
+  // Tall enough for ten rows (the last sits at y=78) with room for its grip.
+  const HEIGHT = 88;
   const HANDLE_RADIUS = 5;
   /**
    * One drawing row per node kind, so eight lines never overlap a waveform.
@@ -164,6 +167,7 @@
     "duck-in": 51,
     pause: 60,
     start: 69,
+    switchTo: 78,
   };
 
   let canvas = $state<HTMLCanvasElement | null>(null);
@@ -347,7 +351,7 @@
     const scale = window.devicePixelRatio || 1;
     const pixels = Math.max(1, Math.round(size * scale));
     const column = total > 0 ? Math.round(Math.min(1, (position * 1000) / total) * size) : 0;
-    const key = `${layerVersion}|${themeVersion}|${pixels}|${built.width}|${active ?? ""}|${column}|${movingMarker ?? ""}|${markers.handover}|${markers.duckOut}|${markers.duckIn}|${markers.muffle}|${markers.thin}|${markers.volume}|${markers.pause}|${markers.start}|${markers.wait}|${previewMs ?? ""}`;
+    const key = `${layerVersion}|${themeVersion}|${pixels}|${built.width}|${active ?? ""}|${column}|${movingMarker ?? ""}|${markers.handover}|${markers.duckOut}|${markers.duckIn}|${markers.muffle}|${markers.thin}|${markers.volume}|${markers.pause}|${markers.start}|${markers.wait}|${markers.switchTo}|${previewMs ?? ""}`;
     if (key === drawnKey) return;
     drawnKey = key;
 
@@ -390,6 +394,7 @@
       pause: palette.pause,
       start: palette.start,
       wait: palette.wait,
+      switchTo: palette.switchTo,
     };
     for (const [kind, x] of [
       ["handover", markers.handover],
@@ -401,6 +406,7 @@
       ["pause", markers.pause],
       ["start", markers.start],
       ["wait", markers.wait],
+      ["switchTo", markers.switchTo],
     ] as const) {
       if (x === null) continue;
       const active = movingMarker === kind;
@@ -462,6 +468,7 @@
       pause: at(track.pause_at_ms),
       start: at(track.start_at_ms),
       wait: at(track.wait_spans[0]?.[0] ?? 0),
+      switchTo: at(track.switch_at_ms),
     };
   });
 
@@ -546,6 +553,7 @@
         ["pause", markers.pause],
         ["start", markers.start],
         ["wait", markers.wait],
+        ["switchTo", markers.switchTo],
       ] as const)
         .filter(([, at]) => at !== null)
         // The row is what tells two nodes at the same instant apart.

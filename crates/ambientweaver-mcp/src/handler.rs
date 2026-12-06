@@ -53,6 +53,13 @@ pub trait MixerApi {
     /// Trade places between two lanes without interrupting what is playing.
     fn swap_tracks(&mut self, a: usize, b: usize) -> Result<(), String>;
 
+    /// Play a lane through a folder, in name order, or clear it with `None`.
+    fn set_playlist(&mut self, slot: usize, folder: Option<String>) -> Result<String, String>;
+    /// Load one entry of that folder now and start it.
+    fn play_playlist_entry(&mut self, slot: usize, index: usize) -> Result<String, String>;
+    /// Move a lane to its next playlist entry (the same step the playlist takes at a clip's end).
+    fn next_clip(&mut self, slot: usize) -> Result<String, String>;
+
     /// Output devices, the saved choice, and where the mix is playing.
     fn outputs(&mut self) -> Result<OutputStatus, String>;
     /// Pin an output device by id, label or name; `None` follows the system default (and forgets

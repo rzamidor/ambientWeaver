@@ -70,7 +70,19 @@ pub fn load_pinned() -> Option<PinnedOutput> {
     let path = settings_path()?;
     let text = std::fs::read_to_string(&path).ok()?;
     match serde_json::from_str::<Settings>(&text) {
-        Ok(settings) => settings.output,
+        // A file from an older build (or hand-written without a version) is read as it is; the
+        // fields it has are the fields it means.
+        Ok(settings) if settings.version <= SETTINGS_VERSION => settings.output,
+        // A newer one may describe things this build cannot honour. Ignoring the file is a lost
+        // pin; guessing at it could point the mix at the wrong device.
+        Ok(newer) => {
+            eprintln!(
+                "ambientWeaver: ignoring settings {}: version {} is newer than {SETTINGS_VERSION}",
+                path.display(),
+                newer.version
+            );
+            None
+        }
         Err(err) => {
             eprintln!(
                 "ambientWeaver: ignoring unreadable settings {}: {err}",
@@ -230,6 +242,43 @@ mod tests {
         assert_eq!(resolve("USB DAC", Some(&devices)).unwrap().id, "pipewire:a");
         assert!(resolve("pipewire:gone", Some(&devices)).is_none());
         assert!(resolve("pipewire:a", None).is_none());
+    }
+
+    #[test]
+    fn a_settings_file_from_a_newer_build_is_ignored_rather_than_guessed_at() {
+        // The version field is only worth writing if something reads it: a newer file may describe
+        // a shape this build cannot honour, and a lost pin beats a mix on the wrong device.
+        let _env = TEST_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("ambientweaver-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // SAFETY: every test that touches the variable holds `TEST_ENV`.
+        unsafe { std::env::set_var(CONFIG_DIR_ENV, &dir) };
+
+        let newer = dir.join(SETTINGS_FILE);
+        std::fs::write(
+            &newer,
+            r#"{"version": 99, "output": {"id": "pipewire:future", "name": "Future"}}"#,
+        )
+        .expect("write");
+        assert!(load_pinned().is_none(), "a newer version is not read");
+
+        // An older or unversioned file is read as it is: those are fields this build understands.
+        std::fs::write(
+            &newer,
+            r#"{"output": {"id": "pipewire:old", "name": "Old"}}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            load_pinned().map(|pinned| pinned.id),
+            Some("pipewire:old".to_owned())
+        );
+
+        unsafe { std::env::remove_var(CONFIG_DIR_ENV) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

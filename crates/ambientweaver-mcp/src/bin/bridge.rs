@@ -62,9 +62,10 @@ fn connect(destination: Option<Destination>) -> ExitCode {
                 "--tcp {address} is for platforms without a Unix socket; use --socket PATH"
             ));
         }
-        None => {
-            ambientweaver_mcp::default_socket_path().expect("a default socket path exists on unix")
-        }
+        None => match ambientweaver_mcp::default_socket_path() {
+            Some(path) => path,
+            None => return fail("this build has no default socket path; pass --socket PATH"),
+        },
     };
 
     let stream = match UnixStream::connect(&path) {

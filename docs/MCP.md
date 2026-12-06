@@ -113,7 +113,7 @@ device name — "listening on …", or why not.
 
 ## Tools
 
-Sixteen. The lane tools are addressed by **lane index** (0-based, as the window numbers them):
+Nineteen. The lane tools are addressed by **lane index** (0-based, as the window numbers them):
 
 | Tool | Does |
 |---|---|
@@ -130,8 +130,14 @@ Sixteen. The lane tools are addressed by **lane index** (0-based, as the window 
 | `crossfade` | Fades one lane out while another fades in, over one duration |
 | `silence_track` | Silences a lane but keeps its playhead moving |
 | `restart_track` | Rewinds a lane and fades it back in from silence |
+| `set_playlist` | Plays a lane through a folder: its audio files in name order. The first clip is loaded and left paused; `null` goes back to a single file |
+| `play_playlist_entry` | Loads one entry now and starts it, skipping the queue |
+| `next_clip` | Moves a lane to its next playlist entry — the step it takes on its own when a clip ends |
 | `list_outputs` | Output devices with their ids, where the system default points, the saved choice, and where the mix plays now |
 | `set_output` | Moves the mix to a device (id, label or name), or `null` / `"default"` to follow the system default and forget the saved choice. Remembered across restarts, so agents should only change it when asked |
+
+A lane with a playlist reports it in `list_tracks` (`playlist: { folder, index, len, autoplay }`), so
+an agent can say which card is playing without listing the folder itself.
 
 Two **resources** for clients that read state instead of calling tools:
 `ambientweaver://mixer/state` and `ambientweaver://mixer/device`.
@@ -146,6 +152,9 @@ Anything that loads a file goes through one check:
 - the path is **canonicalised** (so `..` and symlinks cannot escape);
 - it must be a **file**;
 - it must live under `$HOME` or a root added with `AMBIENTWEAVER_MCP_ROOTS`.
+
+A **folder** (`set_playlist`) goes through the same rule, checked as a directory: an agent cannot point
+a lane at a folder outside those roots.
 
 The decoded audio is also held to the session budget described in
 [`USAGE.md`](USAGE.md#loaded-audio) — 2 GB, shared by every lane.

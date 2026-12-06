@@ -29,8 +29,11 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
   (slots, command ring, scheduling, mixing), `engine/output.rs` (the cpal stream and the mixer
   hand-off), `devices.rs` (device ids, the sink filter, `DeviceMonitor`), `decode.rs` (symphonia),
   `peaks.rs` (waveform envelope), `bin/cli.rs` (headless harness).
-- `src-tauri/src/lib.rs` holds every Tauri command and `AppState`; `src-tauri/src/output.rs` the
-  output policy (pin / follow default / fall back) and its settings file; `main.rs` only calls `run()`.
+- `src-tauri/src/lib.rs` holds `AppState` and every Tauri command the window calls;
+  `src-tauri/src/mcp.rs` the agent side — `AppMixer`, the listener and its client cap;
+  `src-tauri/src/output.rs` the output policy (pin / follow default / fall back) and its settings
+  file; `src-tauri/src/playlist.rs` the worker that keeps a playlist fed; `main.rs` only calls
+  `run()`.
 
 ## Engine contracts (do not break these)
 
@@ -183,6 +186,35 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     the reset and deletes `settings.json`. `AppState.output` is locked before `audio` and never while
     `audio` is held.
 
+26. **A playlist is a folder, one clip resident.** A lane holds `Playlist { folder, entries, index,
+    autoplay, switched }` on the **control side**; the audio thread still sees exactly one buffer per
+    lane. Entries are scanned once by the caller (`audio_files_in`: audio extensions, number-aware
+    name order, dotfiles skipped) and handed over with `set_playlist_entries`; an entry is a path — a
+    500-track folder costs nothing. `set_playlist_folder` is `#[cfg(test)]`: a second reading of the
+    directory is how the clip and the list came to disagree once already.
+27. **Nothing decodes under the engine lock.** The playlist worker (`src-tauri/src/playlist.rs`)
+    polls `Engine::due_advances()` every 150 ms, decodes the clip **outside** the lock, then installs
+    it with `advance_to`. It also preloads the next entry once eight seconds are left, so a boundary
+    is a swap rather than a wait — **most urgent lane first**, because every lane in that window is
+    inside the same eight seconds and slot order starves the last ones. A preload that does not fit
+    the session budget is remembered (`too_big`) rather than retried: re-decoding hundreds of
+    megabytes every tick would peg a core and hold every other lane's preload behind it. Both sets
+    are pruned against the preloads actually wanted, so neither grows.
+28. **An advance is a load that may keep playing.** `load_playlist_entry` erases the lane's chain —
+    the ladder describes one clip, and its positions mean nothing on the next one — and the plain
+    `load_decoded` pauses the lane. `advance_to` re-asserts playing only when the lane's `autoplay`
+    is on; the first clip of a folder always waits for ▶.
+29. **Two things ask for an advance, and the clip end loses.** A `switch to` node (a moment: it fires
+    once per clip, `switched` is reset by every entry load) names an entry, and the playlist carries
+    on from there. Otherwise the clip running out asks for `index + 1`, and the end of the list
+    simply stops. `at_clip_end` reads the playhead the callback holds on the last frame.
+30. **`switch to` is a control node.** It has no atomics and makes no sound; only the control thread
+    reads it. It is unique per lane like the rest, the ladder offers it only on a lane with a folder,
+    and its hue is the tenth — no two kinds share one.
+31. **A folder is policy-checked like a file.** `PathPolicy::check_folder` canonicalises, insists on a
+    directory and confines it to the same roots, so `set_playlist` cannot be used to read the
+    filesystem.
+
 ## Backends and versions
 
 - CPAL 0.18 with the `pipewire` feature: `default_host()` prefers PipeWire → PulseAudio → ALSA.
@@ -260,10 +292,9 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   recall cannot stall the main-thread `mixer_view` poll. Decoded bytes are counted while decoding and
   stop at `MAX_SESSION_BYTES`, because the engine would refuse the rest anyway.
 - The **app** implements `MixerApi` over its shared `Arc<AppState>` and serves the handler from
-  `spawn_mcp_server` in `src-tauri/src/lib.rs`, so an agent drives the same engine the window does.
-  Never add a second engine process for MCP.
-- `spawn_mcp_server` must return: the accept loop owns a thread because the Tauri window is built
-  after it. Running `serve_mcp` inline hangs the app on the "listening" line with no window — which
+  `mcp::spawn` in `src-tauri/src/mcp.rs`, so an agent drives the same engine the window does. Never
+  add a second engine process for MCP.
+- `mcp::spawn` must return: the accept loop owns a thread because the Tauri window is built after it. Running `serve_mcp` inline hangs the app on the "listening" line with no window — which
   only reproduces where the socket can actually bind.
 - The `ambientweaver-mcp` binary is a stdio⇄socket bridge and nothing else; it pumps each direction on
   its own thread, because notifications get no answer.
@@ -394,7 +425,7 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
 - A new mixer operation needs: a state field (atomic) or a command, an engine method, a Tauri command
   (async if it decodes or opens a device), an `api.ts` entry, UI wiring, and a test unless it is pure
   atomic plumbing. To expose it to agents as well, add it to `MixerApi` too — `AppMixer` in
-  `src-tauri/src/lib.rs` and `FakeMixer` in `crates/ambientweaver-mcp/src/testing.rs` then fail to
+  `src-tauri/src/mcp.rs` and `FakeMixer` in `crates/ambientweaver-mcp/src/testing.rs` then fail to
   compile until both answer it — and map it in `tools.rs`.
 
 ## Conventions

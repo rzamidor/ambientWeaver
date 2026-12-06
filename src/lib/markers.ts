@@ -16,6 +16,7 @@ export const MARKER_KINDS: MarkerKind[] = [
   "Wait",
   "Pause",
   "Start",
+  "SwitchTo",
 ];
 
 /** Kinds a lane may hold only one of. Waits are spacing, so they may repeat. */
@@ -27,13 +28,23 @@ export const UNIQUE_KINDS: MarkerKind[] = [
   "Handover",
   "Pause",
   "Start",
+  "SwitchTo",
 ];
 
 /** Node kinds that move the transport rather than shape the sound. */
 export const TRANSPORT_KINDS: MarkerKind[] = ["Pause", "Start"];
 
 export function kindLabel(kind: MarkerKind): string {
-  return kind === "Pause" ? "pause at" : kind === "Start" ? "start at" : kind.toLowerCase();
+  switch (kind) {
+    case "Pause":
+      return "pause at";
+    case "Start":
+      return "start at";
+    case "SwitchTo":
+      return "switch to";
+    default:
+      return kind.toLowerCase();
+  }
 }
 
 /** A fresh node of `kind`, with durations that do something audible straight away. */
@@ -63,6 +74,7 @@ export function newMarker(kind: MarkerKind, relation: MarkerRelation, atMs = 0):
     ramp_ms: kind === "Duck" ? 1_000 : 0,
     amount: kind === "Muffle" || kind === "Thin" ? 0.6 : 0,
     target: null,
+    entry: kind === "SwitchTo" ? 0 : null,
     db: kind === "Volume" ? -6 : 0,
   };
 }
@@ -174,6 +186,8 @@ function resolvedField(track: TrackView, kind: MarkerKind): number {
       return track.pause_at_ms;
     case "Start":
       return track.start_at_ms;
+    case "SwitchTo":
+      return track.switch_at_ms;
     default:
       return 0;
   }
