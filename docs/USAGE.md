@@ -39,6 +39,21 @@ If you once moved ambientWeaver to another device in `pavucontrol` (or another m
 remembers that route for the app and keeps applying it to **System default** too. Move it back to
 the default sink there once and this picker is in charge again.
 
+### If it crackles
+
+Crackle and dropouts are a buffer problem, not a loudness one — a level that is too hot sounds
+squashed or dull (the master stage bends peaks over 0.8), never choppy. `audio_status` lists the
+sample rate, the channels and the block size in frames (`512 frames` by default). A virtual cable
+(VB-Cable, VoiceMeeter), a Bluetooth sink or a busy Windows audio service may need a longer block:
+
+```sh
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver
+```
+
+Bigger trades latency for stability — 1024 frames is ~21 ms at 48 kHz, which a stream does not
+notice. Memory is never the cause: the engine refuses a clip over its budget instead of degrading,
+so a mix that plays at all is a mix that fits.
+
 ## Lanes
 
 Up to 16 lanes. Only as many rows as you need are shown — the **TRACKS** `−` / `+` in the header
@@ -75,16 +90,66 @@ when the session moves on around it.
 Each loaded lane draws its clip, with the fade ramps it will actually follow shaded over the audio
 and a playhead.
 
-- **Fade in / out** — drag the dots at either end of the waveform, or type exact durations in the two
-  fields beside them. The fade times are properties of the clip: they are heard on every pass, loop
-  or not. A fade may not exceed the clip, and `fade in + fade out` may not exceed its length. A clip
-  shorter than the default 2 s + 3 s gets its fades scaled down to half its length when it loads, so
-  short sounds play at full level instead of fading in and out at once.
+- **Fade in / out** — drag the handles at either end of the waveform, or drag the two fade fields
+  (see **Numbers** below). The fade times are properties of the clip: they are heard on every pass,
+  loop or not. A fade may not exceed the clip, and `fade in + fade out` may not exceed its length —
+  the two can never swap places, so a fade-in always ends before its fade-out begins. A clip shorter
+  than the default 2 s + 3 s gets its fades scaled down to half its length when it loads, so short
+  sounds play at full level instead of fading in and out at once.
+- **Where the fades happen** — the fade-in is measured from **where the lane starts playing**, not
+  from the top of its clip: a lane whose ladder opens with `start at 1:00` fades in at 1:00, and the
+  ramp is **drawn there too** (its handles travel with it, so you drag the ramp where you hear it).
+  The fade-out ends **where the lane stops** — at a `pause at` node when the ladder has one, otherwise
+  at the end of the clip — and is drawn ending there as well.
+- **Curve** — three symbols beside the fade fields, each drawn as the curve it applies: **decibel**
+  (the default, −60 dB to unity), **linear**, and **equal-power** (the one that keeps two sounds at
+  the same loudness while they cross). The box next to them shows the curve you are using with a dot
+  on it: drag that dot and you bend the curve yourself, in **both** directions — up for a faster
+  rise, down for a slower one, sideways to shift where the bend happens — the curve passes exactly
+  through the dot, wherever you put it. Hand-drawn curves light **none** of the three symbols, even
+  when the shape happens to look like one of them: what runs is yours, and a highlighted button would
+  claim otherwise. The dot's number (`custom 73`) is stored with the lane and travels in presets.
 - **Seek** — click or drag anywhere on the waveform, or type a position as `min:ss` (`1:30`,
   `1:02:03`, or plain seconds) in the field next to the lane name.
 - **Time under the pointer** — rest the pointer on a waveform and a small `min:ss` box follows it, so
   a node or a fade can be placed where you mean.
+- **Numbers** — every level, fade length and depth is a small box you can work in three ways: drag
+  it sideways to change it, hold **shift** while dragging for a tenth of the movement, or
+  **double-click** it to type an exact value. The bar behind the number is the slider. Dragging back
+  to where you pressed returns the number you started from, so a wrong nudge costs nothing.
 - **Restart** — rewinds the lane and fades it back in from silence.
+
+## Publishing the mix: as an output, or as a microphone
+
+Two switches in the transport bar hand the mix to another program — Kenku FM, Discord, OBS, a DAW.
+Both are **Linux only** (PipeWire or PulseAudio). On Windows and macOS they appear greyed out with a
+note: the same job is done by a virtual cable driver such as VB-Cable.
+
+- **Expose as output** — creates a playback device called `ambientWeaver-mix` and plays the mix into
+  it instead of your speakers, so another program can record from it. Your speakers go quiet while
+  this is on; the device you were using before is put back when you switch it off. Nothing is
+  remembered between runs: a device that only exists while the app runs should not be the saved
+  choice.
+- **Expose as microphone** — publishes `ambientWeaver-microphone` as a capture device. It carries
+  whatever plays in `ambientWeaver-mix`, so this alone gives you silence until the mix is playing
+  into that device — which is what the first switch does. It exists on its own so that another
+  program can play into the virtual device and be heard as a microphone.
+
+Once the microphone is on, two things appear beside the switches:
+
+- **a microphone picker** — `— none, mix only —` by default. Pick one of your real microphones and it
+  is played into `ambientWeaver-microphone` together with the ambience, so whoever listens hears you
+  and the mix in one device. Monitors are never offered (a sink's own loopback would howl) and
+  neither is the app's own device. The list starts on your system's default input, and the choice
+  lasts for the session, like the switches themselves.
+- **the name to pick** in Kenku FM or Discord, e.g. `→ ambientWeaver-microphone`.
+
+Hover either switch or the picker for the same explanation, or for the reason it is unavailable. The
+voice has no fader of its own yet: its level is the microphone's own, so use your mixer (or
+`pavucontrol`, under Recording) until it earns one.
+
+One caveat that bites people: **do not monitor the combined device to the speakers.** A microphone
+that carries the mix, played back through your speakers, will hear them and howl. Use headphones.
 
 ## Playlists: a lane that plays a folder
 
@@ -116,7 +181,8 @@ A lane can play through a **folder** instead of a single file: press `📂 Load 
 ## The node ladder
 
 `+` under a lane opens the node menu, and the lane's ladder appears beneath it: one row per node, and
-between rows a rung that says how the next node follows the one above.
+between rows a rung that says how the next node follows the one above. Hover any kind in the menu, or
+any node on a row, and a line says what it does to the sound.
 
 - **`THEN`** — when the node above *ends*.
 - **`AND`** — at the same moment as the node above *starts*.
@@ -130,7 +196,7 @@ Placing a node has three routes:
 
 | To do this | Do that |
 |---|---|
-| Add a node | `+` → pick a kind; it joins the bottom of the ladder |
+| Add a node | `+` → pick a kind; it joins the bottom of the ladder, anchored at the playhead |
 | Place it in time | Drag a row by its `⠿` grip and drop it on the lane's waveform |
 | Re-time the ladder | Drag a row by its `⠿` grip onto another rung |
 | Move a node already placed | Drag its coloured line on the waveform |
@@ -158,8 +224,8 @@ starts the muted section and the crossfade at the same moment.
 | Node | What it does | Fields |
 |---|---|---|
 | `duck` | Goes quiet for N s and comes back, over its own ramp. Length 0 means "quiet until the clip runs out" | for, ramp |
-| `muffle` | Closes a low-pass for N s — distant, through a wall | for, intensity |
-| `thin` | Opens a high-pass for N s — the muffle's mirror; both together make a band | for, depth |
+| `muffle` | Closes a low-pass for N s — distant, through a wall | for, intensity, in, out |
+| `thin` | Opens a high-pass for N s — the muffle's mirror; both together make a band | for, depth, in, out |
 | `volume` | Moves this lane's gain to a level, over a fade | to dB, over |
 | `handover` | Fades this lane into another over N s; the target defaults to the next loaded lane | over, to |
 | `wait` | Nothing at all — a gap that pushes everything below it later | for |
@@ -177,9 +243,31 @@ playhead stops, so clip time cannot carry a `start` node; pause and start are ti
 playback started. The trade-off: a pause/start line is drawn at its own time on the clip axis, which
 matches the audible position only while the lane plays from the start.
 
-**A `wait` at the top of the ladder is an entry hold.** A lane that opens with `wait 15 s` does not
-take over the instant a handover reaches it: it holds 15 seconds, then starts from its own top. A
-handover at 1:30 brings the next clip in at 1:45.
+**A `wait` is a buffer on its own lane.** It stops the track for that long — it does **not** mute it.
+The difference matters: a hold lane is not playing at all (its playhead is still), whereas silencing a
+lane keeps it running silently (that is what the lane's `🔇 Silence` button does). A wait high in the
+ladder is therefore the lane's *entry buffer*: how long it waits before it starts.
+
+- **It never starts its own lane.** Pressing ▶ on the lane, or anything else beginning to play, leaves
+  a lane with an entry buffer exactly where it is. Only a handover — or the lane's own ▶ — brings it in.
+- **It only affects the lane it sits on.** A wait on track 2 delays track 2; track 1 keeps playing
+  until its handover point as though the wait were not there.
+- **It is a buffer, not an extra delay on a time point.** A `start at 2:30` with a `wait 5 s` starts at
+  2:30, and in either order — `start` then `wait`, or `wait` then `start` — it is the same ladder.
+  The later of the two gates wins: a handover at 2:25 starts it at 2:30, one at 2:00 also starts it at
+  2:30 (never before its own time point), and one at 2:30 with the hold takes it to 2:35.
+- **Several waits up there add up**, and a `start at`/`pause at` between them does not break the run.
+- **Below an audible node it is spacing**, not an entry buffer: `muffle THEN wait 20 s` delays the
+  nodes under it and has nothing to do with a handover.
+
+The two sections — `muffle` and `thin` — have **their own edges**: `in` and `out` are how long the
+filter takes to arrive and to leave. On the track the section is drawn as a shaded band with the
+shape itself outlined over it — up across the fade-in, flat while it is closed, down across the
+fade-out — so the two fields are visible at a glance. `0` keeps the built-in edge, which is what a
+preset written before these fields existed carries, so nothing saved earlier changes.
+
+Every duration, depth and level on a node row is a **box slider**: drag sideways, hold `shift` for a
+tenth of the movement, double-click to type. Nothing in the ladder needs the old up/down steppers.
 
 ## Presets
 

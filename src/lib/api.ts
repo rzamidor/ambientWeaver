@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AudioStatus,
+  ExposeStatus,
   FadeCurve,
   MarkerSpec,
   MixerView,
@@ -63,6 +64,17 @@ export const api = {
     invoke("set_track_autoplay", { slot, autoplay }),
 
   savePreset: (path: string) => invoke("save_preset", { path }),
+  /**
+   * Turn the virtual output device or the virtual microphone on or off. Returns the new state;
+   * fails with the reason when the system cannot do it.
+   */
+  setExposed: (kind: "output" | "microphone", on: boolean) =>
+    invoke<ExposeStatus>("set_exposed", { kind, on }),
+  /**
+   * Choose the microphone played into the virtual microphone, or null to keep the mix alone.
+   * Returns the new state.
+   */
+  setVoice: (source: string | null) => invoke<ExposeStatus>("set_voice", { source }),
   /** Returns non-fatal warnings, e.g. files that no longer exist. */
   loadPreset: (path: string) => invoke<string[]>("load_preset", { path }),
 };

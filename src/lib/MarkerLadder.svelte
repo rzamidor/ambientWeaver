@@ -2,7 +2,9 @@
   import { onDestroy } from "svelte";
 
   import { api } from "$lib/api";
+  import NumberSlider from "$lib/NumberSlider.svelte";
   import {
+    KIND_HELP,
     MARKER_KINDS,
     addNode,
     clipMsAt,
@@ -52,7 +54,15 @@
 
   function add(kind: MarkerKind): void {
     picking = false;
-    const result = addNode(track.markers, kind);
+    // A node added here belongs where the lane is now: anchored at 0:00 a `handover` fired the
+    // moment it appeared, and a `volume` jumped the lane before the user had touched anything.
+    const result = addNode(track.markers, kind, {
+      atMs: track.position_s * 1000,
+      durationMs: track.duration_s * 1000,
+      gainDb: track.gain_db,
+      playlistIndex: track.playlist_index,
+      playlistLen: playlist.length,
+    });
     if ("error" in result) {
       onError(result.error);
       return;
@@ -158,7 +168,11 @@
     {#if picking}
       <div class="kinds">
         {#each MARKER_KINDS.filter((kind) => kind !== "SwitchTo" || playlist.length > 0) as kind (kind)}
-          <button class="kind {kind.toLowerCase()}" title={`add a ${kindLabel(kind)} node`} onclick={() => add(kind)}>
+          <button
+            class="kind {kind.toLowerCase()}"
+            title={`add a ${kindLabel(kind)} node — ${KIND_HELP[kind]}`}
+            onclick={() => add(kind)}
+          >
             {kindLabel(kind)}
           </button>
         {/each}
@@ -204,7 +218,10 @@
         >
           ⠿
         </button>
-        <span class="tag chip {marker.kind.toLowerCase()}">{kindLabel(marker.kind)}</span>
+        <span
+          class="tag chip {marker.kind.toLowerCase()}"
+          title={KIND_HELP[marker.kind]}
+        >{kindLabel(marker.kind)}</span>
 
         {#if index === 0}
           <input
@@ -246,143 +263,211 @@
             <span class="hint">point this lane at a folder first — a switch needs a playlist</span>
           {/if}
         {:else if marker.kind === "Thin"}
-          <label>
-            for
-            <input
-              type="number"
-              min="0.1"
-              max="3600"
-              step="0.5"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
-          <label>
-            depth {(marker.amount * 100).toFixed(0)}%
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="5"
-              title="how much of the low end goes"
-              value={Math.round(marker.amount * 100)}
-              onchange={(event) => patch(index, { amount: Number(event.currentTarget.value) / 100 })}
+          <div class="number">
+            <span>for</span>
+            <NumberSlider
+              label="length"
+              value={marker.len_ms / 1000}
+              min={0.1}
+              max={3600}
+              step={0.5}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
             />
-          </label>
+          </div>
+          <div class="number">
+            <span>depth</span>
+            <NumberSlider
+              label="amount"
+              hint="how much of the low end goes"
+              value={Math.round(marker.amount * 100)}
+              min={0}
+              max={100}
+              step={5}
+              unit="%"
+              onCommit={(value) => patch(index, { amount: value / 100 })}
+            />
+          </div>
+          <div class="number">
+            <span>in</span>
+            <NumberSlider
+              label="fade in"
+              hint="how long the filter takes to arrive; 0 is the built-in edge"
+              value={marker.fade_in_ms / 1000}
+              min={0}
+              max={marker.len_ms / 1000}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { fade_in_ms: value * 1000 })}
+            />
+          </div>
+          <div class="number">
+            <span>out</span>
+            <NumberSlider
+              label="fade out"
+              hint="how long the filter takes to leave"
+              value={marker.fade_out_ms / 1000}
+              min={0}
+              max={marker.len_ms / 1000}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { fade_out_ms: value * 1000 })}
+            />
+          </div>
         {:else if marker.kind === "Volume"}
-          <label>
-            to
-            <input
-              type="number"
-              min="-60"
-              max="12"
-              step="0.5"
-              title="where this lane's gain lands"
-              value={marker.db.toFixed(1)}
-              onchange={(event) => patch(index, { db: Number(event.currentTarget.value) })}
-            /> dB
-          </label>
-          <label>
-            over
-            <input
-              type="number"
-              min="0"
-              max="60"
-              step="0.1"
-              title="how long the move takes"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
+          <div class="number">
+            <span>to</span>
+            <NumberSlider
+              label="level"
+              hint="where this lane's gain lands"
+              value={marker.db}
+              min={-60}
+              max={12}
+              step={0.5}
+              unit="dB"
+              onCommit={(value) => patch(index, { db: value })}
+            />
+          </div>
+          <div class="number">
+            <span>over</span>
+            <NumberSlider
+              label="length"
+              hint="how long the move takes"
+              value={marker.len_ms / 1000}
+              min={0}
+              max={60}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
+            />
+          </div>
         {:else if marker.kind === "Pause" || marker.kind === "Start"}
-          <label>
-            over
-            <input
-              type="number"
-              min="0"
-              max="60"
-              step="0.1"
-              title="how long the fade takes, so the move is not a snap"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
+          <div class="number">
+            <span>over</span>
+            <NumberSlider
+              label="length"
+              hint="how long the fade takes, so the move is not a snap"
+              value={marker.len_ms / 1000}
+              min={0}
+              max={60}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
+            />
+          </div>
         {:else if marker.kind === "Wait"}
-          <label>
-            for
-            <input
-              type="number"
-              min="0.1"
-              max="3600"
-              step="0.5"
-              title="nothing happens here: it pushes the nodes after it later"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
+          <div class="number">
+            <span>for</span>
+            <NumberSlider
+              label="length"
+              hint="nothing happens here: it pushes the nodes after it later"
+              value={marker.len_ms / 1000}
+              min={0.1}
+              max={3600}
+              step={0.5}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
+            />
+          </div>
           {#if index === 0}
-            <span class="hint" title="a wait at the top of the ladder is this lane's entry hold">
-              entry hold — waits this long before taking over from a handover
+            <span
+              class="hint"
+              title="a wait above the sound is this lane's entry buffer: it stops the track for this long before it starts. It never starts the lane by itself"
+            >
+              entry buffer — stops this track this long before it starts
             </span>
           {/if}
         {:else if marker.kind === "Duck"}
-          <label>
-            for
-            <input
-              type="number"
-              min="0"
-              step="0.5"
-              title="0 = quiet until the clip runs out"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
-          <label>
-            ramp
-            <input
-              type="number"
-              min="0.05"
-              max="60"
-              step="0.1"
-              value={(marker.ramp_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { ramp_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
-        {:else if marker.kind === "Muffle"}
-          <label>
-            for
-            <input
-              type="number"
-              min="0.1"
-              max="3600"
-              step="0.5"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
-          <label>
-            intensity {(marker.amount * 100).toFixed(0)}%
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="5"
-              value={Math.round(marker.amount * 100)}
-              onchange={(event) => patch(index, { amount: Number(event.currentTarget.value) / 100 })}
+          <div class="number">
+            <span>for</span>
+            <NumberSlider
+              label="length"
+              hint="0 = quiet until the clip runs out"
+              value={marker.len_ms / 1000}
+              min={0}
+              max={60}
+              step={0.5}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
             />
-          </label>
+          </div>
+          <div class="number">
+            <span>ramp</span>
+            <NumberSlider
+              label="ramp"
+              value={marker.ramp_ms / 1000}
+              min={0.05}
+              max={60}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { ramp_ms: value * 1000 })}
+            />
+          </div>
+        {:else if marker.kind === "Muffle"}
+          <div class="number">
+            <span>for</span>
+            <NumberSlider
+              label="length"
+              value={marker.len_ms / 1000}
+              min={0.1}
+              max={3600}
+              step={0.5}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
+            />
+          </div>
+          <div class="number">
+            <span>intensity</span>
+            <NumberSlider
+              label="amount"
+              hint="how far behind the wall the lane sits"
+              value={Math.round(marker.amount * 100)}
+              min={0}
+              max={100}
+              step={5}
+              unit="%"
+              onCommit={(value) => patch(index, { amount: value / 100 })}
+            />
+          </div>
+          <div class="number">
+            <span>in</span>
+            <NumberSlider
+              label="fade in"
+              hint="how long the wall takes to close; 0 is the built-in edge"
+              value={marker.fade_in_ms / 1000}
+              min={0}
+              max={marker.len_ms / 1000}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { fade_in_ms: value * 1000 })}
+            />
+          </div>
+          <div class="number">
+            <span>out</span>
+            <NumberSlider
+              label="fade out"
+              hint="how long the wall takes to open again"
+              value={marker.fade_out_ms / 1000}
+              min={0}
+              max={marker.len_ms / 1000}
+              step={0.1}
+              unit="s"
+              onCommit={(value) => patch(index, { fade_out_ms: value * 1000 })}
+            />
+          </div>
         {:else if marker.kind === "Handover"}
-          <label>
-            over
-            <input
-              type="number"
-              min="0.1"
-              max="60"
-              step="0.5"
-              value={(marker.len_ms / 1000).toFixed(1)}
-              onchange={(event) => patch(index, { len_ms: Number(event.currentTarget.value) * 1000 })}
-            /> s
-          </label>
+          <div class="number">
+            <span>over</span>
+            <NumberSlider
+              label="length"
+              value={marker.len_ms / 1000}
+              min={0.1}
+              max={60}
+              step={0.5}
+              unit="s"
+              onCommit={(value) => patch(index, { len_ms: value * 1000 })}
+            />
+          </div>
           <label>
             to
             <select
@@ -640,7 +725,8 @@
     color: var(--danger);
   }
 
-  label {
+  label,
+  .number {
     display: flex;
     align-items: center;
     gap: 0.35rem;

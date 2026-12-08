@@ -1,11 +1,23 @@
 # ambientWeaver
 
-A non-destructive ambiance mixer for the desktop. Load a few audio clips, fade and shape them live,
-and let them hand over to each other without a seam — rain into a fireplace, a tavern into a forest.
-Rust audio engine, Tauri v2 window, everything local: no accounts, no cloud, no upload.
+**A non-destructive ambiance mixer.** Up to sixteen clips play at once and hand over to each
+other without a seam — rain into a fireplace, a tavern into a forest — while per-lane nodes duck,
+muffle, thin and fade them on cue. A forty-minute session can assemble itself.
 
-> Status: beta. The engine and the window are feature complete and run on Linux; the Windows build is
-> wired up in CI but not yet verified on hardware. Version 0.8.0.
+Everything runs on your own machine: a Rust audio engine behind a Tauri window, no account, no cloud,
+no upload. You can drive it from the window, from a local AI agent, or both at once.
+
+Send the mix to your speakers, or hand it to another program as a **playback device** or a
+**microphone** — Kenku FM, Discord, OBS — with no re-encoding on the way (built in on Linux; on Windows
+you need a VB-Cable or similar).
+
+![The ambientWeaver window: four lanes with clips, fade ramps and a node ladder](img/ambientWeaver0.9.0.png)
+
+> Status: beta. Engine and window are feature complete and run on Linux; the Windows build compiles in
+> CI, runs okay but the testing is limited. Bugs may occur.
+
+**Jump to:** [What it does](#what-it-does) · [Install](#install) · [First run](#first-run) ·
+[Agent](#drive-it-from-an-agent) · [Docs](#documentation)
 
 ## What it does
 
@@ -13,11 +25,17 @@ Rust audio engine, Tauri v2 window, everything local: no accounts, no cloud, no 
   Drag a lane by its `⠿` grip to reorder — audio and settings move together, and the clip keeps
   playing from the same sample.
 - **Fades that sound like fades.** Every gain change is ramped along a curve you pick: decibel by
-  default (−60 dB to unity, which is what a fade actually sounds like), plus linear, exponential,
-  equal-power and a custom shape knob.
+  default (−60 dB to unity, which is what a fade actually sounds like), linear, or equal-power — or
+  drag the dot on the curve in both axes and draw your own. A fade begins where its lane begins and
+  ends where it stops, so a clip brought in at 2:30 fades in *then*.
+- **Filters with soft edges.** `muffle` and `thin` each carry their own fade-in and fade-out, drawn on
+  the track as the shape they will follow — a wall closing and opening, not a hard switch.
+- **Publish the mix.** On Linux the app can hand its output to another program as a playback device
+  (`ambientWeaver-mix`) or as a microphone (`ambientWeaver-microphone`) — for Kenku FM, Discord or
+  OBS, with no re-encoding in between.
 - **Timed nodes per lane.** A lane holds a ladder of `duck`, `muffle`, `thin`, `volume`, `handover`,
-  `wait`, `pause` and `start`, chained with `THEN` (when the node above ends) or `AND` (at the same
-  moment). A forty-minute mix can assemble itself.
+  `wait`, `pause`, `start` and `switch to`, chained with `THEN` (when the node above ends) or `AND` (at
+  the same moment). Hover any node to be told what it does to the sound.
 - **Handovers.** One lane fades into another over N seconds and starts it from its top — an
   equal-power crossfade, never a hard cut.
 - **Playlists.** Point a lane at a folder and it plays the files in it, one after another, with an
@@ -36,9 +54,9 @@ Take the build for your platform from the release assets — Linux gets an AppIm
 yourself ([`docs/BUILDING.md`](docs/BUILDING.md)).
 
 ```sh
-chmod +x ambientWeaver_0.8.0_amd64.AppImage && ./ambientWeaver_0.8.0_amd64.AppImage
-sudo apt install ./ambientWeaver_0.8.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./ambientWeaver-0.8.0-1.x86_64.rpm  # Fedora
+chmod +x ambientWeaver_0.9.0_amd64.AppImage && ./ambientWeaver_0.9.0_amd64.AppImage
+sudo apt install ./ambientWeaver_0.9.0_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./ambientWeaver-0.9.0-1.x86_64.rpm  # Fedora
 ```
 
 Needs an audio output (PipeWire, PulseAudio or ALSA). The window shows its version in the header —
@@ -51,6 +69,8 @@ please include it in a bug report.
 3. Press **TRACKS +** in the header to add a lane, then drop the next clip on it.
 4. To shape it, open a lane's `+` node menu: `muffle for 20 s` darkens it, `handover` fades it into
    another lane, `wait` pushes everything below it later.
+5. Every number in the window is a **box slider**: drag it sideways to change it, hold `shift` for a
+   tenth of the movement, or double-click it to type an exact value.
 
 Every node, its parameters and the rules the engine enforces: [`docs/USAGE.md`](docs/USAGE.md).
 
@@ -67,7 +87,7 @@ clients such as Claude Desktop. Start the app first — the engine, not the brid
 }
 ```
 
-Setup, the 16 tools, the path policy and every environment variable: [`docs/MCP.md`](docs/MCP.md).
+Setup, the nineteen tools, the path policy and every environment variable: [`docs/MCP.md`](docs/MCP.md).
 
 ## Documentation
 

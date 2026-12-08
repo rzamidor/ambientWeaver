@@ -37,6 +37,9 @@ export type MarkerSpec = {
   ramp_ms: number;
   /** Muffle intensity, 0…1. */
   amount: number;
+  /** How long a section takes to arrive and to leave (muffle, thin); 0 = the built-in edge. */
+  fade_in_ms: number;
+  fade_out_ms: number;
   /** Handover target lane (null = the next loaded lane). */
   target: number | null;
   /** Switch to: the playlist entry to jump to (null = the first one). */
@@ -89,6 +92,37 @@ export type OutputStatus = {
   streaming: boolean;
 };
 
+/**
+ * The two switches that publish the mix on the system mixer. Mirrors
+ * `src-tauri/src/expose.rs::ExposeStatus`.
+ */
+export type ExposeStatus = {
+  /** False where the platform cannot do this (Windows, macOS) or no sound server answers. */
+  available: boolean;
+  /** One sentence for a disabled switch: why not, and what to do instead. */
+  reason: string | null;
+  /** The mix is playing into the virtual device rather than the speakers. */
+  output: boolean;
+  /** The virtual microphone exists and carries what plays in that device. */
+  microphone: boolean;
+  /** The name to pick in another program, e.g. "ambientWeaver-microphone". */
+  source: string | null;
+  /** Every real microphone, so the window can offer them. Empty while the switch is off. */
+  microphones: Microphone[];
+  /** The microphone played into the virtual device (its node name), or null for the mix alone. */
+  mixed: string | null;
+};
+
+/** One capture device to mix in. Mirrors `expose::Microphone`. */
+export type Microphone = {
+  /** The sound server's node name — what the app sends back when one is picked. */
+  name: string;
+  /** What a person reads, e.g. "Ryzen HD Audio Controller Digital Microphone". */
+  label: string;
+  /** The sound server's default input, which is where the picker starts. */
+  default: boolean;
+};
+
 export type AudioStatus = {
   /** The build, straight from the Rust crate version, so a bug report names one version. */
   version: string;
@@ -97,6 +131,7 @@ export type AudioStatus = {
   device: DeviceInfo | null;
   /** One sentence about the MCP listener: where it listens, or why it does not. */
   mcp: string;
+  expose: ExposeStatus;
 };
 
 export type TrackView = {
@@ -115,6 +150,9 @@ export type TrackView = {
   muffle_at_ms: number;
   muffle_len_ms: number;
   muffle_amount: number;
+  /** How long each edge takes; 0 means the built-in edge (what older presets carry). */
+  muffle_fade_in_ms: number;
+  muffle_fade_out_ms: number;
   /** Scheduled transport: freeze the lane here, resume it there (0 = no node). Session clock. */
   pause_at_ms: number;
   start_at_ms: number;
@@ -126,6 +164,8 @@ export type TrackView = {
   thin_at_ms: number;
   thin_len_ms: number;
   thin_amount: number;
+  thin_fade_in_ms: number;
+  thin_fade_out_ms: number;
   /** Volume node: the gain moves to `volume_db` at `volume_at_ms`, over `volume_fade_ms`. */
   volume_at_ms: number;
   volume_fade_ms: number;

@@ -32,8 +32,8 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
 - `src-tauri/src/lib.rs` holds `AppState` and every Tauri command the window calls;
   `src-tauri/src/mcp.rs` the agent side — `AppMixer`, the listener and its client cap;
   `src-tauri/src/output.rs` the output policy (pin / follow default / fall back) and its settings
-  file; `src-tauri/src/playlist.rs` the worker that keeps a playlist fed; `main.rs` only calls
-  `run()`.
+  file; `src-tauri/src/playlist.rs` the worker that keeps a playlist fed; `src-tauri/src/expose.rs`
+  the virtual output/microphone modules; `main.rs` only calls `run()`.
 
 ## Engine contracts (do not break these)
 
@@ -126,8 +126,9 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     with a `start` node alone, or the node never gets its turn: `set_playing(true)` skips such
     lanes (and lanes whose ladder opens with a `wait`, i.e. an entry hold), preset recall skips
     them, and a handover silences and rewinds the incoming lane but does not start it. A lane that
-    holds its entry is started by the callback once the hold — measured from the top of the run — is
-    up. Stopping everything still stops everything. Per-lane ▶, `crossfade` and
+    holds its entry is started by the handover path, never by the run itself — nothing schedules a
+    hold from the top of a run, or the lane would start on its own a hold-length after *anything*
+    began playing. Stopping everything still stops everything. Per-lane ▶, `crossfade` and
     `fade_in*` remain explicit user actions and start at once. A node resolved to 0 ms is written
     as 1 ms, because the atomics spell "no node" as 0 — otherwise a muffle or start at 0:00 would
     silently do nothing.
@@ -146,20 +147,36 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     the spot would leave the fade playing one static sample. `pause_freeze_at_s` (session time) ends
     the fade and only then sets `playing = false`. A start is the mirror: playing on, envelope up
     over its own fade.
-23. **A wait at the top of a ladder is the entry hold.** `apply_markers` publishes it as
-    `entry_wait_ms`; the handover path reads the incoming lane's hold and, when it is non-zero, does
-    not start it: it silences the outgoing lane, restarts the incoming one and writes
-    `entry_due_ms` (session clock). The incoming slot starts itself from its top when the hold is up
-    (`set_entry_due(0)` clears it). Waits anywhere else in the ladder only space out what follows.
-24. **The thin section is the muffle's mirror.** Same shape (`thin_at_ms`/`thin_len_ms`/
+23. **A `wait` is a buffer on its own lane, not a mute and not an added delay.** It stops the track
+    (transport) for its length; silencing is a different thing and belongs to `🔇 Silence`. The
+    *leading group* — every `wait`, `start` or `pause` above the first audible node — is the lane's
+    entry schedule: `entry_hold` sums its waits (so several stack, and a `start`/`pause` between them
+    does not break the run), and a `start` in that group keeps its **own** `at_ms` (below a wait the
+    derived time would be the wait's end, which is why the two orders used to disagree). A wait below
+    an audible node is spacing for what follows and nothing to do with a handover.
+    The handover is the only other way in: it silences the outgoing lane, restarts the incoming one
+    and writes `entry_due_ms = max(session_now + hold, start_at)` — two gates, the later wins, so a
+    start point is never undercut and a hold is never skipped. The callback's start-node firing is
+    skipped while a hold is pending (`holding` in `Mixer::render`). Nothing starts a held lane from
+    the top of a run: reading the first node alone, and arming the hold on play-all, were the two bugs
+    that made "start at + wait" come in early or not wait at all.
+24. **A section has its own edges, and the clip fades are anchored to playback.** `muffle` and `thin`
+    carry `fade_in_ms`/`fade_out_ms` (`0` = the built-in `MUFFLE_EDGE_S`, so old presets are
+    untouched); `section_edges` bounds each by the section and the callback shapes the blend with
+    them, drawn as a gradient band in the window. The **clip** fades are measured from where playback
+    actually is: `play_from_s` is stamped when a lane goes from stopped to playing (so a `start at`
+    2:30 lane fades in at 2:30, not at 0:00) and `stop_at_s` is the pause node's point when one is
+    still ahead, the clip end otherwise (so the fade-out ends at the pause). Both are callback-local
+    fields, no atomics.
+25. **The thin section is the muffle's mirror.** Same shape (`thin_at_ms`/`thin_len_ms`/
     `thin_amount`), same curve-shaped edges, and implemented as `input − one-pole low-pass` so it
     costs a single state per channel (`thin_coeff` from `THIN_OPEN_HZ`…`THIN_CLOSED_HZ`). Applied
     *after* the muffle in the sample loop, so both over one span read as a band-pass.
-25. **A volume node is a scheduled fader move.** It fires once per run like the transport nodes:
+26. **A volume node is a scheduled fader move.** It fires once per run like the transport nodes:
     `set_ramp_ms(fade)` then `set_gain_db(db)`, so the lane's own envelope does the move and the
     lane's gain really lands where the node says (the window's fader follows it). Re-armed when the
     session restarts, alongside `paused_at`/`started_at`/`volume_done`.
-26. **The muffle is a section, not a transition.** `muffle_at_ms` + `muffle_len_ms` place a one-pole
+27. **The muffle is a section, not a transition.** `muffle_at_ms` + `muffle_len_ms` place a one-pole
     low-pass; `muffle_amount` (0…1) picks the cutoff exponentially between `MUFFLE_OPEN_HZ` and
     `MUFFLE_CLOSED_HZ`, and the filtered signal is blended in by the section's own curve-shaped
     edges (`MUFFLE_EDGE_S`), so a band never switches on with a click. Lengths are bounded by
@@ -167,7 +184,7 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     lane (`MAX_FILTER_CHANNELS`; extra channels pass through dry) and lives on the audio thread —
     which is also why its maths is `f64`: `f32::exp` would raise the glibc floor.
 
-27. **The mixer outlives its stream.** `Engine::switch_output` is the only way to change device or
+28. **The mixer outlives its stream.** `Engine::switch_output` is the only way to change device or
     reopen one. It raises the stream's release flag; the callback renders one block that fades to
     silence, moves the `Mixer` into a one-slot rtrb ring and writes silence from then on. If the
     callback never runs again, the closure's `Drop` sends it home instead; if neither returns it
@@ -176,23 +193,23 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     when the channel count changes), and the new callback fades in over `HANDOFF_FADE_MS`. Anything
     new in `Mixer` that depends on the device rate or channel count must be updated there. A device
     that fails to open parks the mixer in `Engine::parked`; never drop it.
-28. **Devices are ids, never names.** Store and pass cpal's `DeviceId` string (`pipewire:<node.name>`);
+29. **Devices are ids, never names.** Store and pass cpal's `DeviceId` string (`pipewire:<node.name>`);
     names are labels and repeat. On PipeWire, cpal's output list also holds `sink_default` /
     `output_default` and every app's playback stream (often all named `unknown`); `devices::tidy`
     keeps sinks only (duplex devices, narrowed by the watcher's media classes). The window keys its
     picker by id; a keyed `{#each}` over duplicate names throws in Svelte 5, even in production.
-29. **Output policy lives in `src-tauri/src/output.rs`, and the output lock comes first.** Pinned
+30. **Output policy lives in `src-tauri/src/output.rs`, and the output lock comes first.** Pinned
     and connected → that device; otherwise the system default, keeping the pin. "System default" is
     the reset and deletes `settings.json`. `AppState.output` is locked before `audio` and never while
     `audio` is held.
 
-26. **A playlist is a folder, one clip resident.** A lane holds `Playlist { folder, entries, index,
+31. **A playlist is a folder, one clip resident.** A lane holds `Playlist { folder, entries, index,
     autoplay, switched }` on the **control side**; the audio thread still sees exactly one buffer per
     lane. Entries are scanned once by the caller (`audio_files_in`: audio extensions, number-aware
     name order, dotfiles skipped) and handed over with `set_playlist_entries`; an entry is a path — a
     500-track folder costs nothing. `set_playlist_folder` is `#[cfg(test)]`: a second reading of the
     directory is how the clip and the list came to disagree once already.
-27. **Nothing decodes under the engine lock.** The playlist worker (`src-tauri/src/playlist.rs`)
+32. **Nothing decodes under the engine lock.** The playlist worker (`src-tauri/src/playlist.rs`)
     polls `Engine::due_advances()` every 150 ms, decodes the clip **outside** the lock, then installs
     it with `advance_to`. It also preloads the next entry once eight seconds are left, so a boundary
     is a swap rather than a wait — **most urgent lane first**, because every lane in that window is
@@ -200,18 +217,18 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
     the session budget is remembered (`too_big`) rather than retried: re-decoding hundreds of
     megabytes every tick would peg a core and hold every other lane's preload behind it. Both sets
     are pruned against the preloads actually wanted, so neither grows.
-28. **An advance is a load that may keep playing.** `load_playlist_entry` erases the lane's chain —
+33. **An advance is a load that may keep playing.** `load_playlist_entry` erases the lane's chain —
     the ladder describes one clip, and its positions mean nothing on the next one — and the plain
     `load_decoded` pauses the lane. `advance_to` re-asserts playing only when the lane's `autoplay`
     is on; the first clip of a folder always waits for ▶.
-29. **Two things ask for an advance, and the clip end loses.** A `switch to` node (a moment: it fires
+34. **Two things ask for an advance, and the clip end loses.** A `switch to` node (a moment: it fires
     once per clip, `switched` is reset by every entry load) names an entry, and the playlist carries
     on from there. Otherwise the clip running out asks for `index + 1`, and the end of the list
     simply stops. `at_clip_end` reads the playhead the callback holds on the last frame.
-30. **`switch to` is a control node.** It has no atomics and makes no sound; only the control thread
+35. **`switch to` is a control node.** It has no atomics and makes no sound; only the control thread
     reads it. It is unique per lane like the rest, the ladder offers it only on a lane with a folder,
     and its hue is the tenth — no two kinds share one.
-31. **A folder is policy-checked like a file.** `PathPolicy::check_folder` canonicalises, insists on a
+36. **A folder is policy-checked like a file.** `PathPolicy::check_folder` canonicalises, insists on a
     directory and confines it to the same roots, so `set_playlist` cannot be used to read the
     filesystem.
 
@@ -300,6 +317,28 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   its own thread, because notifications get no answer.
 - Tools address lanes by **slot index**, not UUID. Anything that loads a file goes through
   `PathPolicy`: canonicalised and confined to `$HOME` plus `AMBIENTWEAVER_MCP_ROOTS`.
+- **Publishing the mix is `src-tauri/src/expose.rs`, never the frontend.** Two independent modules
+  owned by the app: a null sink `ambientweaver_mix` (described `ambientWeaver-mix`) and a
+  `module-remap-source` of its monitor, `ambientweaver_mic` (`ambientWeaver-microphone`). The
+  microphone always needs the sink, so the sink lives while either switch is on, but the mix only
+  plays into it while the *output* switch is on: the tick means "the mix is there", not "a module
+  exists". The label cannot contain a space — `pactl` parses `*_properties` on whitespace and drops
+  the rest, verified — and the engine id comes from `list_output_devices`, never built by hand.
+  Platform floor `cfg!(target_os = "linux")`, runtime floor a cached `pactl info` probe; a system
+  that cannot do it reports `available: false` plus a `reason` the window shows on a greyed switch,
+  and Windows says "use VB-Cable". A sound server restart takes the modules with it, so
+  `expose_status` reports `output: false` when the sink is gone rather than lying.
+- **The microphone picker mixes at the OS level, by node name.** `parse_sources` reads
+  `pactl list sources` block by block, drops anything whose `Monitor of Sink:` is not `n/a` (or whose
+  name ends in `.monitor`) and drops `ambientweaver_mic` — a monitor or our own device is a feedback
+  loop. The choice is a single `module-loopback source=<node> sink=ambientweaver_mix
+  latency_msec=20`, replaced rather than added when it changes: two would double the voice, and the
+  stale one would keep a microphone open that the user believes they left. Nothing is persisted —
+  the modules die with the sound server, so the switches and the picker are session state. The voice
+  has no fader: `module-loopback` has its own volume and the window does not touch it yet.
+- `AMBIENTWEAVER_BUFFER_FRAMES` sets the output block size (default 512, clamped 64…8192). It is
+  the first thing to try when a virtual cable or a Bluetooth sink crackles: a longer block trades
+  latency for headroom, and `audio_status` reports what was asked for.
 - Env: `AMBIENTWEAVER_MCP=0` disables the listener, `AMBIENTWEAVER_MCP_SOCKET` moves the socket (its
   directory must be private to the user or the app refuses to listen), `AMBIENTWEAVER_MCP_TCP` sets
   the address where there is no Unix socket, `AMBIENTWEAVER_MCP_ROOTS` widens the roots.
@@ -347,8 +386,21 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   rebuilt layer of unchanged size never reaches the screen, so paused lanes look frozen.
 - Draw ramps with the engine's own maths: `fadeGain` in `src/lib/fade-drag.ts` mirrors
   `FadeCurve::shape`, so the picture cannot drift from the DSP.
-- `FadeCurve` has five shapes and **decibel is the default** (`10^((t−1)·3)`); `Custom` is `t^k` with
-  `k = 4^(2a−1)` from the lane's `curve_amount` knob. **Every node kind is visible on the track**:
+- `FadeCurve` has five shapes and **decibel is the default** (`10^((t−1)·3)`); `Custom` is the power
+  law `t^p` with `p = 8^(2a − 1)` from the lane's `curve_amount` (`a = 0.5` is a straight line, `a = 0`
+  starts fast, `a = 1` eases in). A power law because a point defines one exactly: `p = log(y)/log(x)`,
+  so `amountFromDot` in `src/lib/curve.ts` is the inverse of `dotOf` and the dot can be dragged
+  anywhere in the box — the knob spans `p ∈ 0.125…8`, which is what leaves only the corners out of
+  reach. Three shapes are offered as symbol buttons (decibel, linear, equal-power); `Exponential`
+  still deserialises from older presets but has no button.
+- The curve picker never re-derives its state from the poll **during** a gesture: `drew` keeps the
+  shape on `Custom` while the dot is being dragged, because the engine is a round trip behind.
+  Clicking a preset is the one place the dot returns to the middle.
+- **Never wrap a button — or a widget whose first control is one — in a `<label>`.** A label runs its
+  first labelable descendant's activation behaviour for any click on a part of it that is not itself
+  interactive, so the drag surface inside the picker turned every drag into a click on the first
+  preset button: the curve snapped back to `decibel` and nothing in the state machine was wrong.
+  `tests/labels.test.ts` scans the components and fails on the shape. **Every node kind is visible on the track**:
   sections (muffle, thin), ramps (duck's two, handover) and the volume/pause/start fades are drawn as
   bands from the resolved times, each kind gets its own marker line and grip row (`ROWS` in
   `Waveform.svelte` — nine rows, `HEIGHT` is 80 to fit them — so no two kinds ever overlap), the grip
@@ -379,9 +431,23 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   Clicking a `+` entry adds the effect; dragging it (or its row chip) onto the track pins it with
   `relation: At`. A tap must add and a drag must place, which is why `dropMarker` ignores a
   pointerup that never left the button.
-- Fade handles and the fade sliders obey one rule: a fade may not exceed the clip, and
-  `fade_in + fade_out ≤ duration` (`maxFadeMs`). A drag is `startDrag(lane fades)` → `dragTo(state,
-  fraction)`, so it can never seed itself from the values it overwrites.
+- Fade handles and fade fields obey one rule: a fade may not exceed the clip, and
+  `fade_in + fade_out ≤ duration` — `clampFadePair` in `fade-drag.ts` is the only implementation, and
+  it trims the *other* side so the pair can never be swapped (a fade-in ending after a fade-out
+  starts is drawn as both handles on the wrong end). A drag is `startDrag(lane fades)` →
+  `dragTo(state, fraction)`, so it can never seed itself from the values it overwrites.
+- Numbers are edited with `NumberSlider` (`src/lib/slider.ts` holds the maths): drag for whole steps,
+  shift-drag for a tenth of them, double-click to type, arrows on the keyboard. It reports through
+  `onInput` while moving and `onCommit` at the end, so nothing polls the engine per pointer pixel.
+  **Every node field in the ladder is one** — no `<input type="number">` steppers are left there —
+  and a node field writes on **commit**, because each write rewrites the whole marker chain.
+- The waveform draws the clip fades **where they are heard**: `entryMs` is the ladder's `start at`
+  point (0 without one) and `stopMs` the `pause at` point (the clip end without one), so the ramps,
+  their handles and `pickHandle`'s hit test all move with the transport nodes. Transport bands were
+  always on that axis; the fade ramps now agree with them.
+- A node added from the ladder's `+` menu lands at **the lane's playhead** and starts from where the
+  lane already is (`LadderContext`: `volume` takes the current gain, `switch to` skips to the next
+  entry). Anchored at 0:00 a `handover` handed the mix over the moment it was added.
 - Sliders and handles share one echo per lane (`fadeEcho`), so both move at once instead of waiting
   for the poll. The `min:ss` field in the header is the editable control and reveals on hover; the
   readout that follows the pointer (`TIP_DELAY_MS`) is read-only.

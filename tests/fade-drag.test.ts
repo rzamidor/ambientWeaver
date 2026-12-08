@@ -5,6 +5,7 @@ import {
   dragTo,
   markerMs,
   nearestWithin,
+  clampFadePair,
   fadeFromPointer,
   fadeGain,
   handleFraction,
@@ -83,6 +84,19 @@ test("handle positions mirror each other across the clip", () => {
   assert.equal(msToFraction(1, 0), 0, "a lane with no duration must not divide by zero");
 });
 
+test("the fades are drawn where they are heard: at the start point and the pause", () => {
+  // A lane of 60 s whose ladder opens with `start at 10 s` and has `pause at 50 s`: the fade-in
+  // handle sits at 10 s + its length, the fade-out handle at 50 s - its length.
+  assert.equal(handleFraction(2_000, "in", 60_000, 10_000, 50_000), 12_000 / 60_000);
+  assert.equal(handleFraction(2_000, "out", 60_000, 10_000, 50_000), 48_000 / 60_000);
+  // Dragging that handle to 20 s asks for 10 s of fade-in, measured from the start point.
+  assert.equal(fadeFromPointer(20_000 / 60_000, "in", 60_000, 0, 10_000, 50_000), 10_000);
+  assert.equal(fadeFromPointer(40_000 / 60_000, "out", 60_000, 0, 10_000, 50_000), 10_000);
+  // Without a node both anchors are the clip's own ends, which is every other lane.
+  assert.equal(handleFraction(2_000, "in", 60_000), 2_000 / 60_000);
+  assert.equal(handleFraction(2_000, "out", 60_000), 58_000 / 60_000);
+});
+
 test("a pointer grabs the handle it is close to, and nothing when it is far", () => {
   // 200 px wide, 10 s clip, fade in 1 s (x=20), fade out 2 s (x=160)
   assert.equal(pickHandle(22, 200, 1_000, 2_000, 10_000), "in");
@@ -91,6 +105,26 @@ test("a pointer grabs the handle it is close to, and nothing when it is far", ()
   assert.equal(pickHandle(21, 200, 1_000, 2_000, 10_000, 4), "in", "a tighter slack rejects it");
   assert.equal(pickHandle(10, 200, 1_000, 2_000, 10_000, 4), null);
   assert.equal(pickHandle(50, 0, 1_000, 2_000, 10_000), null, "unmeasured canvas");
+});
+
+test("a fade pair can never be swapped, whichever side is moved", () => {
+  // The fade-in has to end before the fade-out starts. Asking for more room than the clip has
+  // shortens the *other* side instead of letting the two ramps change places.
+  assert.deepEqual(clampFadePair("in", 8_000, 6_000, 10_000), {
+    fadeInMs: 8_000,
+    fadeOutMs: 2_000,
+  });
+  assert.deepEqual(clampFadePair("out", 8_000, 6_000, 10_000), {
+    fadeInMs: 4_000,
+    fadeOutMs: 6_000,
+  });
+  // Either side alone may take the whole clip; that is a crossfade, not a swap.
+  assert.deepEqual(clampFadePair("in", 10_000, 0, 10_000), { fadeInMs: 10_000, fadeOutMs: 0 });
+  assert.deepEqual(clampFadePair("out", 0, 10_000, 10_000), { fadeInMs: 0, fadeOutMs: 10_000 });
+  // Nonsense in, zeros out — never negative and never past the clip.
+  assert.deepEqual(clampFadePair("in", -5_000, 99_000, 10_000), { fadeInMs: 0, fadeOutMs: 10_000 });
+  assert.deepEqual(clampFadePair("out", -5_000, 99_000, 10_000), { fadeInMs: 0, fadeOutMs: 10_000 });
+  assert.deepEqual(clampFadePair("in", 1_000, 1_000, 0), { fadeInMs: 0, fadeOutMs: 0 });
 });
 
 test("dragging one handle never changes the other fade", () => {

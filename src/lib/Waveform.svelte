@@ -198,6 +198,21 @@
   // do, which is cut off where the clip ends.
   const drawnIn = $derived(Math.min(shownIn, durationMs));
   const drawnOut = $derived(Math.min(shownOut, durationMs));
+  /**
+   * Where the clip fades are *heard*.
+   *
+   * The engine measures them from where the lane starts playing and towards where it stops, so the
+   * picture follows the same two points: a lane whose ladder opens with `start at 1:00` fades in at
+   * 1:00, and one with `pause at 3:00` has finished fading out by 3:00. Without a node they are the
+   * clip's own ends, which is every lane that has neither. Transport nodes are drawn on this same
+   * "when it happens" axis — that is what their bands already were.
+   */
+  const entryMs = $derived(
+    track.markers[0]?.kind === "Start" ? Math.min(track.start_at_ms, durationMs) : 0,
+  );
+  const stopMs = $derived(
+    track.pause_at_ms > 0 ? Math.min(track.pause_at_ms, durationMs) : durationMs,
+  );
 
   // The canvas is as wide as the lane; measure instead of assuming.
   $effect(() => {
@@ -229,8 +244,9 @@
       return;
     }
 
-    const key = `${themeVersion}|${size}|${scale}|${total}|${curve}|${amount}|${fadeIn}|${fadeOut}|${duckFrom}|${duckTo}|${duckLen}|${track.handover_at_ms}|${track.handover_len_ms}|${track.muffle_at_ms}|${track.muffle_len_ms}|${track.thin_at_ms}|${track.thin_len_ms}|${track.volume_at_ms}|${track.volume_fade_ms}` +
-      `|${track.pause_at_ms}|${track.pause_fade_ms}|${track.start_at_ms}|${track.start_fade_ms}` +
+    const key = `${themeVersion}|${size}|${scale}|${total}|${curve}|${amount}|${fadeIn}|${fadeOut}|${duckFrom}|${duckTo}|${duckLen}|${track.handover_at_ms}|${track.handover_len_ms}|${track.muffle_at_ms}|${track.muffle_len_ms}|${track.muffle_fade_in_ms}|${track.muffle_fade_out_ms}` +
+      `|${track.thin_at_ms}|${track.thin_len_ms}|${track.thin_fade_in_ms}|${track.thin_fade_out_ms}|${track.volume_at_ms}|${track.volume_fade_ms}` +
+      `|${track.pause_at_ms}|${track.pause_fade_ms}|${track.start_at_ms}|${track.start_fade_ms}|${entryMs}|${stopMs}` +
       `|${track.wait_spans.map(([from, to]) => `${from}-${to}`).join(",")}`;
     if (layer && key === layerKey && envelope === layerPeaks) return;
 
@@ -268,23 +284,26 @@
 
     if (total > 0) {
       // Fade ramps, shaped by the same curve maths the engine mixes with, filled as the region
-      // that survives each fade.
-      context.fillStyle = palette.hover;
-      context.beginPath();
-      context.moveTo(0, HEIGHT);
+      // that survives each fade — drawn where they are heard: from the lane's entry point (a
+      // `start at` node) and towards where it stops (a `pause at` node).
       const fadeInPx = (fadeIn / total) * size;
       const fadeOutPx = (fadeOut / total) * size;
+      const from = (Math.min(entryMs, total) / total) * size;
+      const until = (Math.min(stopMs, total) / total) * size;
+      context.fillStyle = palette.hover;
+      context.beginPath();
+      context.moveTo(from, HEIGHT);
       const steps = 48;
       for (let step = 0; step <= steps; step += 1) {
         context.lineTo(
-          fadeInPx * (step / steps),
+          from + fadeInPx * (step / steps),
           HEIGHT - fadeGain(curve, step / steps, amount) * HEIGHT,
         );
       }
-      context.lineTo(size - fadeOutPx, 0);
+      context.lineTo(until - fadeOutPx, 0);
       for (let step = 0; step <= steps; step += 1) {
         const gain = fadeGain(curve, 1 - step / steps, amount);
-        context.lineTo(size - fadeOutPx + fadeOutPx * (step / steps), HEIGHT - gain * HEIGHT);
+        context.lineTo(until - fadeOutPx + fadeOutPx * (step / steps), HEIGHT - gain * HEIGHT);
       }
       context.closePath();
       context.fill();
@@ -305,13 +324,62 @@
     );
     band(track.duck_out_ms, track.duck_out_ms + track.duck_len_ms, palette.bandDuck);
     band(track.duck_in_ms, track.duck_in_ms + track.duck_len_ms, palette.bandDuckIn);
-    // The muffle and the thin are sections, not ramps: one band from the marker to its end.
-    band(
+    /// A section band whose shade follows the section's own edges: transparent at the section's
+    /// start, solid once the fade-in is done, solid until the fade-out begins, transparent at its
+    /// end. The built-in edge (0 in the node) is drawn as a short ramp so the shape still reads.
+    const section = (
+      fromMs: number,
+      lenMs: number,
+      fadeInMs: number,
+      fadeOutMs: number,
+      fill: string,
+    ) => {
+      if (!(total > 0) || !(fromMs > 0) || !(lenMs > 0)) return;
+      const from = (Math.min(fromMs, total) / total) * size;
+      const to = (Math.min(fromMs + lenMs, total) / total) * size;
+      if (to - from < 1) return;
+      const edge = (ms: number) =>
+        ms > 0 ? (Math.min(ms, lenMs) / total) * size : Math.min(12, (to - from) / 3);
+      const fadeIn = edge(fadeInMs);
+      const fadeOut = edge(fadeOutMs);
+      const gradient = context.createLinearGradient(from, 0, to, 0);
+      gradient.addColorStop(0, "transparent");
+      gradient.addColorStop(Math.min(0.49, fadeIn / (to - from)), fill);
+      gradient.addColorStop(Math.max(0.51, 1 - fadeOut / (to - from)), fill);
+      gradient.addColorStop(1, "transparent");
+      context.fillStyle = gradient;
+      context.fillRect(from, 0, Math.max(1, to - from), HEIGHT);
+
+      // …and the shape itself, as a line: up over the fade-in, flat while the section is closed,
+      // down over the fade-out. The gradient alone read as "there is a band here"; this says how
+      // it arrives and leaves, which is what the two edge fields are for.
+      context.strokeStyle = fill.replace(/[\d.]+\)$/, "0.85)");
+      context.lineWidth = Math.max(1, scale);
+      context.beginPath();
+      context.moveTo(from, HEIGHT);
+      context.lineTo(from + fadeIn, 0);
+      context.lineTo(to - fadeOut, 0);
+      context.lineTo(to, HEIGHT);
+      context.stroke();
+    };
+
+    // The muffle and the thin are sections with their own edges: the band is drawn as a gradient
+    // that fades in over the node's fade-in and out over its fade-out, so the shade shows how the
+    // effect arrives and leaves rather than only that it is there.
+    section(
       track.muffle_at_ms,
-      track.muffle_at_ms + track.muffle_len_ms,
+      track.muffle_len_ms,
+      track.muffle_fade_in_ms,
+      track.muffle_fade_out_ms,
       palette.bandMuffle,
     );
-    band(track.thin_at_ms, track.thin_at_ms + track.thin_len_ms, palette.bandThin);
+    section(
+      track.thin_at_ms,
+      track.thin_len_ms,
+      track.thin_fade_in_ms,
+      track.thin_fade_out_ms,
+      palette.bandThin,
+    );
     // A volume move, and the fades of a pause or a start, are spans rather than instants.
     band(track.volume_at_ms, track.volume_at_ms + track.volume_fade_ms, palette.bandVolume);
     band(track.pause_at_ms, track.pause_at_ms + track.pause_fade_ms, palette.bandPause);
@@ -368,7 +436,7 @@
 
     for (const side of ["in", "out"] as const) {
       const ms = side === "in" ? drawnIn : drawnOut;
-      const x = handleFraction(ms, side, total) * size;
+      const x = handleFraction(ms, side, total, entryMs, stopMs) * size;
       const lit = active === side;
       context.strokeStyle = lit ? palette.accent : palette.handle;
       context.beginPath();
@@ -539,6 +607,9 @@
       fadeInMs,
       fadeOutMs,
       durationMs,
+      14,
+      entryMs,
+      stopMs,
     );
     const x = pointerFraction(event) * width;
     const marker = nearestWithin(
@@ -571,7 +642,7 @@
     } else {
       event.preventDefault();
       // Read the lane's fades here, before the drag echo takes over.
-      drag = startDrag(side, fadeInMs, fadeOutMs);
+      drag = startDrag(side, fadeInMs, fadeOutMs, entryMs, stopMs);
     }
     try {
       canvas?.setPointerCapture(event.pointerId);

@@ -141,8 +141,11 @@ impl FadeCurve {
             FadeCurve::Exponential => t * t,
             FadeCurve::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
             FadeCurve::Decibel => Self::decibel_shape(t),
-            // 4^(2a − 1): a = 0 → t^0.25, a = 0.5 → t (linear), a = 1 → t^4.
-            FadeCurve::Custom => t.powf(4f32.powf(2.0 * amount.clamp(0.0, 1.0) - 1.0)),
+            // 8^(2a − 1): a = 0 → t^0.125, a = 0.5 → t (linear), a = 1 → t^8. Any point in the unit
+            // square picks one of these — the window takes the exponent as log(y)/log(x) — so a
+            // hand-drawn curve is exact rather than fitted. The 8 is what makes the corners of that
+            // square reachable; 4 left a band where the dot could not go where it was dragged.
+            FadeCurve::Custom => t.powf(8f32.powf(2.0 * amount.clamp(0.0, 1.0) - 1.0)),
         }
     }
 
@@ -210,6 +213,10 @@ pub struct TrackParams {
     muffle_at_ms: AtomicU32,
     muffle_len_ms: AtomicU32,
     muffle_amount: AtomicU32,
+    /// How long the section takes to arrive and to leave. 0 keeps the built-in edge, so presets
+    /// written before these existed sound exactly as they did.
+    muffle_fade_in_ms: AtomicU32,
+    muffle_fade_out_ms: AtomicU32,
     /// Scheduled transport: freeze this lane's playhead at `pause_at_ms`, resume it at
     /// `start_at_ms`. 0 means "no such node". The fades are how long each move takes, so a pause
     /// is a fade-out and a start a fade-in rather than a snap.
@@ -225,6 +232,8 @@ pub struct TrackParams {
     thin_at_ms: AtomicU32,
     thin_len_ms: AtomicU32,
     thin_amount: AtomicU32,
+    thin_fade_in_ms: AtomicU32,
+    thin_fade_out_ms: AtomicU32,
     /// Volume node: move this lane's gain to `volume_db` at `volume_at_ms`, over `volume_fade_ms`.
     volume_at_ms: AtomicU32,
     volume_fade_ms: AtomicU32,
@@ -262,6 +271,8 @@ struct ParamsSnapshot {
     muffle_at_ms: u32,
     muffle_len_ms: u32,
     muffle_amount: u32,
+    muffle_fade_in_ms: u32,
+    muffle_fade_out_ms: u32,
     pause_at_ms: u32,
     start_at_ms: u32,
     pause_fade_ms: u32,
@@ -271,6 +282,8 @@ struct ParamsSnapshot {
     thin_at_ms: u32,
     thin_len_ms: u32,
     thin_amount: u32,
+    thin_fade_in_ms: u32,
+    thin_fade_out_ms: u32,
     volume_at_ms: u32,
     volume_fade_ms: u32,
     volume_db: u32,
@@ -304,6 +317,8 @@ impl TrackParams {
             muffle_at_ms: AtomicU32::new(0),
             muffle_len_ms: AtomicU32::new(4_000f32.to_bits()),
             muffle_amount: AtomicU32::new(0.6f32.to_bits()),
+            muffle_fade_in_ms: AtomicU32::new(0),
+            muffle_fade_out_ms: AtomicU32::new(0),
             pause_at_ms: AtomicU32::new(0),
             start_at_ms: AtomicU32::new(0),
             pause_fade_ms: AtomicU32::new(1_500f32.to_bits()),
@@ -313,6 +328,8 @@ impl TrackParams {
             thin_at_ms: AtomicU32::new(0),
             thin_len_ms: AtomicU32::new(6_000f32.to_bits()),
             thin_amount: AtomicU32::new(0.6f32.to_bits()),
+            thin_fade_in_ms: AtomicU32::new(0),
+            thin_fade_out_ms: AtomicU32::new(0),
             volume_at_ms: AtomicU32::new(0),
             volume_fade_ms: AtomicU32::new(1_000f32.to_bits()),
             volume_db: AtomicU32::new(0),
@@ -456,6 +473,8 @@ impl TrackParams {
             0.0,
             load_f32(&self.muffle_len_ms),
             load_f32(&self.muffle_amount),
+            load_f32(&self.muffle_fade_in_ms),
+            load_f32(&self.muffle_fade_out_ms),
         );
         self.set_transport_nodes(0.0, 0.0);
         self.set_entry_wait(0.0);
@@ -464,6 +483,8 @@ impl TrackParams {
             0.0,
             load_f32(&self.thin_len_ms),
             load_f32(&self.thin_amount),
+            load_f32(&self.thin_fade_in_ms),
+            load_f32(&self.thin_fade_out_ms),
         );
         self.set_volume(0.0, load_f32(&self.volume_fade_ms), MIN_GAIN_DB);
     }
@@ -497,19 +518,38 @@ impl TrackParams {
         store_f32(&self.entry_wait_ms, wait_ms.clamp(0.0, MAX_SECTION_MS));
     }
 
-    /// The thin section: where it starts (0 = none), how long it lasts, how thin it gets.
-    pub fn thin(&self) -> (f32, f32, f32) {
+    /// The thin section: where it starts (0 = none), how long it lasts, how thin it gets, and how
+    /// long each edge takes (0 = the built-in edge).
+    pub fn thin(&self) -> (f32, f32, f32, f32, f32) {
         (
             load_f32(&self.thin_at_ms),
             load_f32(&self.thin_len_ms),
             load_f32(&self.thin_amount),
+            load_f32(&self.thin_fade_in_ms),
+            load_f32(&self.thin_fade_out_ms),
         )
     }
 
-    pub fn set_thin(&self, at_ms: f32, len_ms: f32, amount: f32) {
+    pub fn set_thin(
+        &self,
+        at_ms: f32,
+        len_ms: f32,
+        amount: f32,
+        fade_in_ms: f32,
+        fade_out_ms: f32,
+    ) {
         store_f32(&self.thin_at_ms, at_ms.clamp(0.0, MAX_SECTION_MS));
         store_f32(&self.thin_len_ms, len_ms.clamp(0.0, MAX_SECTION_MS));
         store_f32(&self.thin_amount, amount.clamp(0.0, 1.0));
+        // An edge longer than the section would never finish arriving, so it is bounded by it.
+        store_f32(
+            &self.thin_fade_in_ms,
+            fade_in_ms.clamp(0.0, len_ms.max(0.0)),
+        );
+        store_f32(
+            &self.thin_fade_out_ms,
+            fade_out_ms.clamp(0.0, len_ms.max(0.0)),
+        );
     }
 
     /// The volume node: when the move happens (0 = none), how long it takes, where it lands (dB).
@@ -537,12 +577,15 @@ impl TrackParams {
         store_f32(&self.entry_due_ms, due_ms.max(0.0));
     }
 
-    /// The muffle section: where it starts (0 = none), how long it lasts, and how dark it gets.
-    pub fn muffle(&self) -> (f32, f32, f32) {
+    /// The muffle section: where it starts (0 = none), how long it lasts, how dark it gets, and how
+    /// long each edge takes (0 = the built-in edge).
+    pub fn muffle(&self) -> (f32, f32, f32, f32, f32) {
         (
             load_f32(&self.muffle_at_ms),
             load_f32(&self.muffle_len_ms),
             load_f32(&self.muffle_amount),
+            load_f32(&self.muffle_fade_in_ms),
+            load_f32(&self.muffle_fade_out_ms),
         )
     }
 
@@ -551,10 +594,25 @@ impl TrackParams {
     /// `amount` runs 0…1: 0 leaves the clip untouched, 1 closes the filter as far as it goes. The
     /// length is a *section*, not a transition, so it is bounded by the session rather than by
     /// `MAX_TRANSITION_MS` (a muffled hour is legal, a muffled minute for a crossfade is not).
-    pub fn set_muffle(&self, at_ms: f32, len_ms: f32, amount: f32) {
+    pub fn set_muffle(
+        &self,
+        at_ms: f32,
+        len_ms: f32,
+        amount: f32,
+        fade_in_ms: f32,
+        fade_out_ms: f32,
+    ) {
         store_f32(&self.muffle_at_ms, at_ms.clamp(0.0, MAX_SECTION_MS));
         store_f32(&self.muffle_len_ms, len_ms.clamp(0.0, MAX_SECTION_MS));
         store_f32(&self.muffle_amount, amount.clamp(0.0, 1.0));
+        store_f32(
+            &self.muffle_fade_in_ms,
+            fade_in_ms.clamp(0.0, len_ms.max(0.0)),
+        );
+        store_f32(
+            &self.muffle_fade_out_ms,
+            fade_out_ms.clamp(0.0, len_ms.max(0.0)),
+        );
     }
 
     /// Exchange every parameter with another lane's set.
@@ -589,6 +647,8 @@ impl TrackParams {
             muffle_at_ms: self.muffle_at_ms.load(Ordering::Relaxed),
             muffle_len_ms: self.muffle_len_ms.load(Ordering::Relaxed),
             muffle_amount: self.muffle_amount.load(Ordering::Relaxed),
+            muffle_fade_in_ms: self.muffle_fade_in_ms.load(Ordering::Relaxed),
+            muffle_fade_out_ms: self.muffle_fade_out_ms.load(Ordering::Relaxed),
             pause_at_ms: self.pause_at_ms.load(Ordering::Relaxed),
             start_at_ms: self.start_at_ms.load(Ordering::Relaxed),
             pause_fade_ms: self.pause_fade_ms.load(Ordering::Relaxed),
@@ -598,6 +658,8 @@ impl TrackParams {
             thin_at_ms: self.thin_at_ms.load(Ordering::Relaxed),
             thin_len_ms: self.thin_len_ms.load(Ordering::Relaxed),
             thin_amount: self.thin_amount.load(Ordering::Relaxed),
+            thin_fade_in_ms: self.thin_fade_in_ms.load(Ordering::Relaxed),
+            thin_fade_out_ms: self.thin_fade_out_ms.load(Ordering::Relaxed),
             volume_at_ms: self.volume_at_ms.load(Ordering::Relaxed),
             volume_fade_ms: self.volume_fade_ms.load(Ordering::Relaxed),
             volume_db: self.volume_db.load(Ordering::Relaxed),
@@ -638,6 +700,10 @@ impl TrackParams {
             .store(saved.muffle_len_ms, Ordering::Relaxed);
         self.muffle_amount
             .store(saved.muffle_amount, Ordering::Relaxed);
+        self.muffle_fade_in_ms
+            .store(saved.muffle_fade_in_ms, Ordering::Relaxed);
+        self.muffle_fade_out_ms
+            .store(saved.muffle_fade_out_ms, Ordering::Relaxed);
         self.pause_at_ms.store(saved.pause_at_ms, Ordering::Relaxed);
         self.start_at_ms.store(saved.start_at_ms, Ordering::Relaxed);
         self.pause_fade_ms
@@ -651,6 +717,10 @@ impl TrackParams {
         self.thin_at_ms.store(saved.thin_at_ms, Ordering::Relaxed);
         self.thin_len_ms.store(saved.thin_len_ms, Ordering::Relaxed);
         self.thin_amount.store(saved.thin_amount, Ordering::Relaxed);
+        self.thin_fade_in_ms
+            .store(saved.thin_fade_in_ms, Ordering::Relaxed);
+        self.thin_fade_out_ms
+            .store(saved.thin_fade_out_ms, Ordering::Relaxed);
         self.volume_at_ms
             .store(saved.volume_at_ms, Ordering::Relaxed);
         self.volume_fade_ms
@@ -824,9 +894,16 @@ impl MixerShared {
                 .map(|(slot, track)| {
                     let (handover_at_ms, handover_len_ms, handover_slot) = track.handover();
                     let (duck_out_ms, duck_in_ms, duck_len_ms) = track.duck();
-                    let (muffle_at_ms, muffle_len_ms, muffle_amount) = track.muffle();
+                    let (
+                        muffle_at_ms,
+                        muffle_len_ms,
+                        muffle_amount,
+                        muffle_fade_in,
+                        muffle_fade_out,
+                    ) = track.muffle();
                     let (pause_at_ms, start_at_ms) = track.transport_nodes();
-                    let (thin_at_ms, thin_len_ms, thin_amount) = track.thin();
+                    let (thin_at_ms, thin_len_ms, thin_amount, thin_fade_in, thin_fade_out) =
+                        track.thin();
                     let (volume_at_ms, volume_fade_ms, volume_db) = track.volume();
                     let (pause_fade_ms, start_fade_ms) = track.transport_fades();
                     TrackView {
@@ -840,6 +917,8 @@ impl MixerShared {
                         muffle_at_ms,
                         muffle_len_ms,
                         muffle_amount,
+                        muffle_fade_in_ms: muffle_fade_in,
+                        muffle_fade_out_ms: muffle_fade_out,
                         pause_at_ms,
                         start_at_ms,
                         pause_fade_ms,
@@ -848,6 +927,8 @@ impl MixerShared {
                         thin_at_ms,
                         thin_len_ms,
                         thin_amount,
+                        thin_fade_in_ms: thin_fade_in,
+                        thin_fade_out_ms: thin_fade_out,
                         volume_at_ms,
                         volume_fade_ms,
                         volume_db,
@@ -906,6 +987,10 @@ pub struct TrackView {
     pub muffle_at_ms: f32,
     pub muffle_len_ms: f32,
     pub muffle_amount: f32,
+    /// How long each edge of the section takes, so the track can draw the ramp it will follow.
+    /// 0 means the built-in edge, which is what a preset written before these existed carries.
+    pub muffle_fade_in_ms: f32,
+    pub muffle_fade_out_ms: f32,
     /// Scheduled transport nodes: freeze this lane's playhead here, resume it there (0 = none),
     /// each over its own fade.
     pub pause_at_ms: f32,
@@ -918,6 +1003,8 @@ pub struct TrackView {
     pub thin_at_ms: f32,
     pub thin_len_ms: f32,
     pub thin_amount: f32,
+    pub thin_fade_in_ms: f32,
+    pub thin_fade_out_ms: f32,
     /// Volume node: the lane's gain moves to `volume_db` at `volume_at_ms`, over `volume_fade_ms`.
     pub volume_at_ms: f32,
     pub volume_fade_ms: f32,

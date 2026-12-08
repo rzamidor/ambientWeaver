@@ -3,6 +3,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
+  import NumberSlider from "$lib/NumberSlider.svelte";
   import TrackLane from "$lib/TrackLane.svelte";
   import { crossfadeMs } from "$lib/crossfade";
   import { firstFreeLane, laneAt, nextFreeLane, serialQueue } from "$lib/drop";
@@ -304,6 +305,55 @@
     }
   }
 
+  /** Set while a switch is being flipped: `pactl` plus a device open is not instant. */
+  let togglingExpose = $state(false);
+
+  /** The tooltip for a switch: what it does, or why it cannot be used here. */
+  function exposeHint(kind: "output" | "microphone", what: string): string {
+    const expose = status?.expose;
+    if (!expose?.available) {
+      return expose?.reason ?? "publishing audio devices is not available on this system";
+    }
+    return `Expose as ${kind}: ${what}`;
+  }
+
+  async function toggleExposed(kind: "output" | "microphone", on: boolean): Promise<void> {
+    togglingExpose = true;
+    try {
+      const next = await api.setExposed(kind, on);
+      if (status) status = { ...status, expose: next };
+      error = "";
+      // The device list and where the mix plays both moved.
+      await loadOutputs();
+      notice = next.microphone
+        ? `exposed as “${next.source}” — pick it in the other program`
+        : on
+          ? "mix is playing into the virtual device"
+          : "virtual device removed";
+    } catch (err) {
+      error = String(err);
+      notice = "";
+    } finally {
+      togglingExpose = false;
+    }
+  }
+
+  /** Pick which microphone is played into the virtual device ("" = the mix alone). */
+  async function chooseVoice(name: string): Promise<void> {
+    try {
+      const next = await api.setVoice(name === "" ? null : name);
+      if (status) status = { ...status, expose: next };
+      error = "";
+      notice =
+        next.mixed === null
+          ? "the virtual microphone carries the mix alone"
+          : `mixing in ${next.microphones.find((mic) => mic.name === next.mixed)?.label ?? next.mixed}`;
+    } catch (err) {
+      error = String(err);
+      notice = "";
+    }
+  }
+
   async function retryAudio() {
     await send(() => api.reopenAudio());
     await refreshStatus();
@@ -458,14 +508,14 @@
             <option value={option.value}>{option.label}</option>
           {/each}
         </select>
-        {#if outputs?.pinned}
-          <button
-            class="reset"
-            title="forget this device and follow the system default"
-            onclick={() => void chooseOutput(SYSTEM_DEFAULT)}>↺</button
-          >
-        {/if}
       </label>
+      {#if outputs?.pinned}
+        <button
+          class="reset"
+          title="forget this device and follow the system default"
+          onclick={() => void chooseOutput(SYSTEM_DEFAULT)}>↺</button
+        >
+      {/if}
       <button onclick={savePreset}>💾 Save preset</button>
       <button onclick={loadPreset}>📥 Load preset</button>
     </div>
@@ -486,20 +536,79 @@
     <button onclick={() => send(() => api.setPlaying(true))}>▶ Start all</button>
     <button onclick={() => send(() => api.setPlaying(false))}>⏸ Pause all</button>
 
-    <label class="master">
-      Master {Math.round(view?.master_gain_db ?? 0)} dB
+    <label
+      class="expose"
+      title={exposeHint(
+        "output",
+        "publish the mix as a playback device called “ambientWeaver-mix”, and play into it instead of your speakers — so OBS, a DAW or another program can record it. Your speakers go quiet while this is on",
+      )}
+    >
       <input
-        type="range"
-        min="-60"
-        max="12"
-        step="0.5"
+        type="checkbox"
+        checked={status?.expose.output ?? false}
+        disabled={!status?.expose.available || togglingExpose}
+        onchange={(event) => void toggleExposed("output", event.currentTarget.checked)}
+      />
+      Expose as output
+    </label>
+
+    <label
+      class="expose"
+      title={exposeHint(
+        "microphone",
+        "publish the mix as a microphone called “ambientWeaver-microphone”, so Discord, Kenku FM or OBS can pick it as an input. It carries whatever plays in the virtual device, so “Expose as output” is what puts the mix there",
+      )}
+    >
+      <input
+        type="checkbox"
+        checked={status?.expose.microphone ?? false}
+        disabled={!status?.expose.available || togglingExpose}
+        onchange={(event) => void toggleExposed("microphone", event.currentTarget.checked)}
+      />
+      Expose as microphone
+    </label>
+
+    {#if status?.expose.microphone}
+      <label
+        class="expose"
+        title="which microphone is played into “ambientWeaver-microphone” along with the mix, so whoever listens hears you and the ambience together. Pick none to send the ambience alone"
+      >
+        mic
+        <select
+          value={status.expose.mixed ?? ""}
+          onchange={(event) => void chooseVoice(event.currentTarget.value)}
+        >
+          <option value="">— none, mix only —</option>
+          {#each status.expose.microphones as microphone (microphone.name)}
+            <option value={microphone.name}>
+              {microphone.label}{microphone.default ? " (default)" : ""}
+            </option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+
+    {#if status?.expose.source}
+      <span class="expose-source" title="pick this device in the other program">
+        → {status.expose.source}
+      </span>
+    {/if}
+
+    <label class="master">
+      Master
+      <NumberSlider
+        label="Master gain"
+        hint="the level everything is mixed to"
         value={masterEcho ?? view?.master_gain_db ?? 0}
-        oninput={(event) => {
-          const value = Number(event.currentTarget.value);
+        min={-60}
+        max={12}
+        step={0.5}
+        unit="dB"
+        onInput={(value) => {
           masterEcho = value;
           void api.setMasterGain(value).catch((err) => (error = String(err)));
         }}
-        onchange={() => (masterEcho = null)}
+        onCommit={() => (masterEcho = null)}
       />
     </label>
     <div class="meter master-meter" title="master level">
@@ -642,7 +751,7 @@
     color: var(--text-dim);
   }
 
-  .output .reset {
+  .presets .reset {
     padding: 0.1rem 0.4rem;
   }
 
@@ -701,13 +810,21 @@
     color: var(--text-muted);
   }
 
-  .master {
-    margin-left: auto;
+  .expose {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+  .expose-source {
+    font-size: 0.72rem;
+    color: var(--text-faint);
+    white-space: nowrap;
   }
 
-  input[type="range"] {
-    width: 120px;
-    accent-color: var(--accent);
+  .master {
+    margin-left: auto;
   }
 
   input[type="number"] {

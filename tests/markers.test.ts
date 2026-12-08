@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  KIND_HELP,
   MARKER_KINDS,
   addNode,
   anchorOnTop,
@@ -16,6 +17,7 @@ import {
   patchNode,
   removeNode,
 } from "../src/lib/markers.ts";
+import type { LadderContext } from "../src/lib/markers.ts";
 import type { MarkerSpec, TrackView } from "../src/lib/types.ts";
 
 /** A chain of the given kinds, top first, as the ladder would build it. */
@@ -78,25 +80,82 @@ test("the top node always anchors a time and everything below follows a rung", (
   assert.equal(fixed[1].relation, "Then", "a stray absolute below the top becomes THEN");
 });
 
+/** A lane that is three minutes in, at −12 dB, on entry 2 of 5. */
+function lane(over: Partial<LadderContext> = {}): LadderContext {
+  return {
+    atMs: 180_000,
+    durationMs: 240_000,
+    gainDb: -12,
+    playlistIndex: 2,
+    playlistLen: 5,
+    ...over,
+  };
+}
+
+test("a new node lands at the playhead, not at 0:00", () => {
+  // A handover added from the menu used to anchor at 0:00 and fire at once, handing the mix over
+  // the same second it was placed.
+  const added = addNode([], "Handover", lane());
+  assert.ok("markers" in added);
+  assert.equal(added.markers[0].at_ms, 180_000);
+  assert.equal(added.markers[0].relation, "At");
+});
+
+test("a new node is kept inside the clip", () => {
+  const at_end = addNode([], "Duck", lane({ atMs: 999_000 }));
+  assert.ok("markers" in at_end);
+  assert.equal(at_end.markers[0].at_ms, 240_000, "clamped to the clip, not past it");
+  const before_start = addNode([], "Duck", lane({ atMs: -5_000 }));
+  assert.ok("markers" in before_start);
+  assert.equal(before_start.markers[0].at_ms, 0);
+});
+
+test("a switch node points at the next entry, and a volume node at the lane's own gain", () => {
+  const switch_to = addNode([], "SwitchTo", lane());
+  assert.ok("markers" in switch_to);
+  assert.equal(switch_to.markers[0].entry, 3, "entry 2 is playing, so it skips to 3");
+
+  // The last entry wraps: a switch with nowhere to go would silently re-start the folder.
+  const wrapped = addNode([], "SwitchTo", lane({ playlistIndex: 4 }));
+  assert.ok("markers" in wrapped);
+  assert.equal(wrapped.markers[0].entry, 0);
+
+  // One entry is no choice at all: leave the default alone rather than switch to itself.
+  const single = addNode([], "SwitchTo", lane({ playlistLen: 1 }));
+  assert.ok("markers" in single);
+  assert.equal(single.markers[0].entry, 0);
+
+  const volume = addNode([], "Volume", lane());
+  assert.ok("markers" in volume);
+  assert.equal(volume.markers[0].db, -12, "starts where the lane is, so nothing jumps");
+});
+
+test("every node kind explains itself on hover", () => {
+  for (const kind of MARKER_KINDS) {
+    const help = KIND_HELP[kind];
+    assert.ok(help && help.length > 20, `${kind} has a line of help`);
+  }
+});
+
 test("a lane takes one node per kind, but any number of waits", () => {
-  const once = addNode(chain(), "Duck");
+  const once = addNode(chain(), "Duck", lane());
   assert.ok("markers" in once);
-  const again = addNode(once.markers, "Duck");
+  const again = addNode(once.markers, "Duck", lane());
   assert.ok("error" in again, "a second duck is refused");
   assert.match(again.error, /already has a duck/);
 
-  const first = addNode(chain(), "Wait");
+  const first = addNode(chain(), "Wait", lane());
   assert.ok("markers" in first);
-  const second = addNode(first.markers, "Wait");
+  const second = addNode(first.markers, "Wait", lane());
   assert.ok("markers" in second, "waits may repeat");
   assert.equal(second.markers.filter((m) => m.kind === "Wait").length, 2);
 });
 
 test("a node added to a non-empty ladder follows the one above it", () => {
-  const added = addNode(chain("Muffle"), "Thin");
+  const added = addNode(chain("Muffle"), "Thin", lane());
   assert.ok("markers" in added);
   assert.equal(added.markers[1].relation, "Then");
-  const first = addNode([], "Volume");
+  const first = addNode([], "Volume", lane());
   assert.ok("markers" in first);
   assert.equal(first.markers[0].relation, "At");
 });

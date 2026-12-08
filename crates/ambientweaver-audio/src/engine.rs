@@ -372,6 +372,14 @@ pub struct MarkerSpec {
     /// Muffle intensity, 0…1.
     #[serde(default)]
     pub amount: f32,
+    /// How long a section takes to arrive and to leave (muffle, thin).
+    ///
+    /// 0 keeps the built-in edge, so a preset written before these existed sounds exactly as it
+    /// did; the window writes them when the user drags the section's edges.
+    #[serde(default)]
+    pub fade_in_ms: f32,
+    #[serde(default)]
+    pub fade_out_ms: f32,
     /// Handover: the lane it hands over to (`None` = the next loaded lane).
     #[serde(default)]
     pub target: Option<usize>,
@@ -1272,8 +1280,10 @@ impl Engine {
                 marker.start_ms,
                 (marker.end_ms - marker.start_ms).max(0.0),
                 spec.amount,
+                spec.fade_in_ms.max(0.0),
+                spec.fade_out_ms.max(0.0),
             ),
-            _ => params.set_muffle(0.0, 0.0, 0.0),
+            _ => params.set_muffle(0.0, 0.0, 0.0, 0.0, 0.0),
         }
 
         match (spec(MarkerKind::Duck), placed(MarkerKind::Duck)) {
@@ -1295,8 +1305,10 @@ impl Engine {
                 marker.start_ms,
                 (marker.end_ms - marker.start_ms).max(0.0),
                 spec.amount,
+                spec.fade_in_ms.max(0.0),
+                spec.fade_out_ms.max(0.0),
             ),
-            _ => params.set_thin(0.0, 0.0, 0.0),
+            _ => params.set_thin(0.0, 0.0, 0.0, 0.0, 0.0),
         }
 
         match (spec(MarkerKind::Volume), placed(MarkerKind::Volume)) {
@@ -1308,22 +1320,35 @@ impl Engine {
             _ => params.set_volume(0.0, 0.0, MIN_GAIN_DB),
         }
 
+        // The leading group is the lane's entry schedule: waits, plus any start/pause moments among
+        // them, before anything audible. A start node up there keeps its **own** time point however
+        // the waits sit around it, so `start at 2:30` with `wait 5 s` is the same ladder in either
+        // order — below a wait the derived time would be the wait's end, not 2:30.
+        let leading: Vec<&MarkerSpec> = self.markers[slot]
+            .iter()
+            .take_while(|marker| {
+                matches!(
+                    marker.kind,
+                    MarkerKind::Wait | MarkerKind::Start | MarkerKind::Pause
+                )
+            })
+            .collect();
+        let leading_start = leading
+            .iter()
+            .find(|marker| marker.kind == MarkerKind::Start)
+            .map(|marker| marker.at_ms.max(0.0));
         let moment = |kind: MarkerKind| placed(kind).map(|marker| marker.start_ms);
         params.set_transport_nodes(
             moment(MarkerKind::Pause).unwrap_or(0.0),
-            moment(MarkerKind::Start).unwrap_or(0.0),
+            leading_start
+                .or_else(|| moment(MarkerKind::Start))
+                .unwrap_or(0.0),
         );
         params.set_transport_fades(
             spec(MarkerKind::Pause).map_or(0.0, |marker| marker.len_ms),
             spec(MarkerKind::Start).map_or(0.0, |marker| marker.len_ms),
         );
-        // A wait at the top of the ladder is this lane's entry hold: when something hands over to
-        // it, it waits that long before taking over. Any other wait only spaces out what follows.
-        let entry = self.markers[slot]
-            .first()
-            .filter(|marker| marker.kind == MarkerKind::Wait)
-            .map_or(0.0, |marker| marker.len_ms);
-        params.set_entry_wait(entry);
+        params.set_entry_wait(entry_hold(&self.markers[slot]));
 
         match (spec(MarkerKind::Handover), placed(MarkerKind::Handover)) {
             (Some(spec), Some(marker)) => params.set_handover(
@@ -1615,9 +1640,9 @@ impl Engine {
                     let params = self.shared.track(slot);
                     let (handover_at_ms, handover_len_ms, handover_slot) = params.handover();
                     let (duck_out_ms, duck_in_ms, duck_len_ms) = params.duck();
-                    let (muffle_at_ms, muffle_len_ms, muffle_amount) = params.muffle();
+                    let (muffle_at_ms, muffle_len_ms, muffle_amount, _, _) = params.muffle();
                     let (pause_at_ms, start_at_ms) = params.transport_nodes();
-                    let (thin_at_ms, thin_len_ms, thin_amount) = params.thin();
+                    let (thin_at_ms, thin_len_ms, thin_amount, _, _) = params.thin();
                     let (volume_at_ms, volume_fade_ms, volume_db) = params.volume();
                     let playlist = &self.playlists[slot];
                     Some(TrackDoc {
@@ -1900,6 +1925,8 @@ fn empty_spec() -> MarkerSpec {
         len_ms: 0.0,
         ramp_ms: 0.0,
         amount: 0.0,
+        fade_in_ms: 0.0,
+        fade_out_ms: 0.0,
         target: None,
         entry: None,
         db: 0.0,
@@ -1941,6 +1968,8 @@ fn normalize_markers(markers: Vec<MarkerSpec>) -> Vec<MarkerSpec> {
                 target: None,
                 entry: None,
                 db: 0.0,
+                fade_in_ms: 0.0,
+                fade_out_ms: 0.0,
             });
         }
         normalized.push(marker);
@@ -1966,6 +1995,8 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             target: None,
             entry: None,
             db: 0.0,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
         });
     }
     if doc.duck_out_ms > 0.0 || doc.duck_in_ms > 0.0 {
@@ -1980,6 +2011,8 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             target: None,
             entry: None,
             db: 0.0,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
         });
     }
     if doc.pause_at_ms > 0.0 {
@@ -2030,6 +2063,8 @@ fn markers_from_legacy(doc: &TrackDoc) -> Vec<MarkerSpec> {
             target: doc.handover_slot,
             entry: None,
             db: 0.0,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
         });
     }
     markers
@@ -2102,6 +2137,44 @@ fn warn_on(warnings: &mut Vec<String>, action: &str, slot: usize, result: Result
 
 /// A clip fade, no longer than the clip minus the other fade. An empty lane has no clip to measure
 /// against, so the value passes through.
+/// The entry hold: every `wait` that sits above anything audible in the ladder.
+///
+/// A `wait` at the top is the common case — "wait ten seconds, then play" — but a ladder may put a
+/// `start` or a `pause` above it, and those produce no sound, so they do not end the hold. Only a
+/// node that is heard (duck, muffle, thin, volume, handover, switch) does: a wait *after* one of
+/// those is spacing, not an entry hold, and it must keep meaning "space out what follows".
+fn entry_hold(markers: &[MarkerSpec]) -> f32 {
+    markers
+        .iter()
+        .take_while(|marker| {
+            matches!(
+                marker.kind,
+                MarkerKind::Wait | MarkerKind::Start | MarkerKind::Pause
+            )
+        })
+        .filter(|marker| marker.kind == MarkerKind::Wait)
+        .map(|marker| marker.len_ms.max(0.0))
+        .sum()
+}
+
+/// How long a section's arrival and departure take, in seconds.
+///
+/// A section node carries its own `fade_in_ms`/`fade_out_ms`; 0 means "the built-in edge", which is
+/// what every preset written before those fields existed carries. Each edge is bounded by the
+/// section, and by `MUFFLE_EDGE_S` when there is nothing else to go on.
+fn section_edges(len_s: f32, fade_in_s: f32, fade_out_s: f32) -> (f32, f32) {
+    let len = len_s.max(0.001);
+    let builtin = len.clamp(0.001, MUFFLE_EDGE_S);
+    let edge = |value: f32| {
+        if value > 0.0 {
+            value.clamp(0.001, len)
+        } else {
+            builtin
+        }
+    };
+    (edge(fade_in_s), edge(fade_out_s))
+}
+
 fn clamp_fade(ms: f32, other_ms: f32, clip_ms: f32) -> f32 {
     if clip_ms <= 0.0 {
         return ms;
@@ -2193,14 +2266,17 @@ impl Slot {
         if self.fade_in_s <= 0.0 && self.fade_out_s <= 0.0 {
             return 1.0;
         }
+        // Both ramps are measured from where the lane actually plays: the head from the position
+        // playback began at (`start at` decides *when*, this decides *where it comes up*), the tail
+        // towards where it is due to stop (the pause point, or the end of the clip).
         let head = if self.fade_in_s > 0.0 {
-            self.curve
-                .shape(position / self.fade_in_s, self.curve_amount)
+            let played = position - self.play_from_s;
+            self.curve.shape(played / self.fade_in_s, self.curve_amount)
         } else {
             1.0
         };
         let tail = if self.fade_out_s > 0.0 {
-            let remaining = (self.frames as f64 / self.rate) as f32 - position;
+            let remaining = self.stop_at_s - position;
             self.curve
                 .shape(remaining / self.fade_out_s, self.curve_amount)
         } else {
@@ -2277,14 +2353,18 @@ impl Slot {
         if position < start || position >= end {
             return 0.0;
         }
-        let edge = self.muffle_len_s.clamp(0.001, MUFFLE_EDGE_S);
+        let (rise, fall) = section_edges(
+            self.muffle_len_s,
+            self.muffle_fade_in_s,
+            self.muffle_fade_out_s,
+        );
         let rising = self.curve.shape(
-            ((position - start) / edge).clamp(0.0, 1.0),
+            ((position - start) / rise).clamp(0.0, 1.0),
             self.curve_amount,
         );
         let falling = self
             .curve
-            .shape(((end - position) / edge).clamp(0.0, 1.0), self.curve_amount);
+            .shape(((end - position) / fall).clamp(0.0, 1.0), self.curve_amount);
         rising.min(falling)
     }
 
@@ -2299,14 +2379,15 @@ impl Slot {
         if position < start || position >= end {
             return 0.0;
         }
-        let edge = self.thin_len_s.clamp(0.001, MUFFLE_EDGE_S);
+        let (rise, fall) =
+            section_edges(self.thin_len_s, self.thin_fade_in_s, self.thin_fade_out_s);
         let rising = self.curve.shape(
-            ((position - start) / edge).clamp(0.0, 1.0),
+            ((position - start) / rise).clamp(0.0, 1.0),
             self.curve_amount,
         );
         let falling = self
             .curve
-            .shape(((end - position) / edge).clamp(0.0, 1.0), self.curve_amount);
+            .shape(((end - position) / fall).clamp(0.0, 1.0), self.curve_amount);
         rising.min(falling)
     }
 
@@ -2355,6 +2436,12 @@ struct Slot {
     /// Clip fades in seconds, read once per block: the ramp the waveform draws at each end.
     fade_in_s: f32,
     fade_out_s: f32,
+    /// Clip position (in seconds) playback last began from — where the fade-in is measured from, so
+    /// a lane that starts at 2:30 fades in *then*, not while it was still silent at 0:00.
+    play_from_s: f32,
+    /// Clip position (in seconds) playback is due to stop at: the pause node's point when one is
+    /// scheduled, the end of the clip otherwise. The fade-out ends here.
+    stop_at_s: f32,
     /// Duck markers in seconds (0 = no marker) and the length of both ramps.
     duck_out_s: f32,
     duck_in_s: f32,
@@ -2363,6 +2450,9 @@ struct Slot {
     muffle_at_s: f32,
     muffle_len_s: f32,
     muffle_amount: f32,
+    /// How long each edge of the section takes; 0 means the built-in edge.
+    muffle_fade_in_s: f32,
+    muffle_fade_out_s: f32,
     /// One-pole coefficient for this block, from `muffle_amount` (read once per block).
     muffle_coeff: f32,
     /// One-pole state per output channel, so a stereo clip keeps both sides independent.
@@ -2371,6 +2461,8 @@ struct Slot {
     thin_at_s: f32,
     thin_len_s: f32,
     thin_amount: f32,
+    thin_fade_in_s: f32,
+    thin_fade_out_s: f32,
     thin_coeff: f32,
     thin_state: [f32; MAX_FILTER_CHANNELS],
     /// Volume node: when it fires (session seconds), how long the move takes, where it lands, and
@@ -2505,14 +2597,10 @@ impl Mixer {
                 slot.pause_freeze_at_s = 0.0;
                 slot.entry_due_s = 0.0;
             }
-            // A lane that holds its entry now holds it from the top of this run.
-            for index in 0..MAX_TRACKS {
-                let params = shared.track(index);
-                let hold = params.entry_wait();
-                if hold > 0.0 && !params.playing() {
-                    params.set_entry_due(hold);
-                }
-            }
+            // A lane that waits for its entry is *not* scheduled here: the hold exists so that a
+            // handover does not arrive on top of a track that is still starting. Arming it from the
+            // top of a run made the lane start on its own five seconds after anything else began
+            // playing, which is the opposite of waiting.
         }
         self.was_playing = playing;
 
@@ -2550,6 +2638,7 @@ impl Mixer {
             if restarted {
                 slot.restart_seen = generation;
                 slot.pos = 0.0;
+                slot.play_from_s = 0.0;
                 slot.finished = false;
                 slot.handed_over = false;
                 slot.paused_at = false;
@@ -2610,7 +2699,10 @@ impl Mixer {
                 slot.pausing = false;
                 params.set_playing(false);
             }
-            if slot.start_at_s > 0.0 && !slot.started_at && elapsed >= slot.start_at_s {
+            // A start node is a floor, not permission to jump a hold: a lane handed over with a
+            // wait does not begin before the hold is up, even when its own start point came first.
+            let holding = slot.entry_due_s > 0.0 && elapsed < slot.entry_due_s;
+            if slot.start_at_s > 0.0 && !slot.started_at && elapsed >= slot.start_at_s && !holding {
                 slot.started_at = true;
                 if slot.start_fade_s > 0.0 {
                     params.set_ramp_ms(slot.start_fade_s * 1_000.0);
@@ -2627,6 +2719,21 @@ impl Mixer {
                 slot.finished = false;
                 slot.env.restart_from_silence();
             }
+            // Where the clip fades are measured from and to. The head starts where this run of
+            // playback began (a `start at` node or a handover both land here), the tail ends where
+            // the lane is due to stop: the pause node's point when one is still ahead of us, the
+            // end of the clip otherwise.
+            if lane_playing && !slot.was_playing {
+                slot.play_from_s = (slot.pos / slot.rate) as f32;
+            }
+            slot.stop_at_s =
+                if slot.pause_at_s > 0.0 && !slot.paused_at && slot.pause_at_s > elapsed {
+                    let until_pause = slot.pause_at_s - elapsed;
+                    ((slot.pos / slot.rate) as f32 + until_pause)
+                        .min((slot.frames as f64 / slot.rate) as f32)
+                } else {
+                    (slot.frames as f64 / slot.rate) as f32
+                };
             slot.playing = lane_playing;
             slot.was_playing = lane_playing;
 
@@ -2643,17 +2750,22 @@ impl Mixer {
             slot.duck_out_s = duck_out_ms * 0.001;
             slot.duck_in_s = duck_in_ms * 0.001;
             slot.duck_len_s = (duck_len_ms * 0.001).max(0.001);
-            let (muffle_at_ms, muffle_len_ms, muffle_amount) = params.muffle();
+            let (muffle_at_ms, muffle_len_ms, muffle_amount, muffle_fade_in, muffle_fade_out) =
+                params.muffle();
             slot.muffle_at_s = muffle_at_ms * 0.001;
             slot.muffle_len_s = (muffle_len_ms * 0.001).max(0.0);
+            slot.muffle_fade_in_s = muffle_fade_in * 0.001;
+            slot.muffle_fade_out_s = muffle_fade_out * 0.001;
             slot.muffle_amount = muffle_amount.clamp(0.0, 1.0);
             slot.muffle_coeff = muffle_coefficient(slot.muffle_amount, self.device_rate);
             let (pause_at_ms, start_at_ms) = params.transport_nodes();
             slot.pause_at_s = pause_at_ms * 0.001;
             slot.start_at_s = start_at_ms * 0.001;
-            let (thin_at_ms, thin_len_ms, thin_amount) = params.thin();
+            let (thin_at_ms, thin_len_ms, thin_amount, thin_fade_in, thin_fade_out) = params.thin();
             slot.thin_at_s = thin_at_ms * 0.001;
             slot.thin_len_s = (thin_len_ms * 0.001).max(0.0);
+            slot.thin_fade_in_s = thin_fade_in * 0.001;
+            slot.thin_fade_out_s = thin_fade_out * 0.001;
             slot.thin_amount = thin_amount.clamp(0.0, 1.0);
             slot.thin_coeff = thin_coefficient(slot.thin_amount, self.device_rate);
             let (volume_at_ms, volume_fade_ms, volume_db) = params.volume();
@@ -2697,12 +2809,16 @@ impl Mixer {
                     incoming.set_silenced(false);
                     incoming.request_restart();
                     // A lane whose ladder opens with a wait holds fire: the handover schedules its
-                    // start, and the lane starts itself from its top when the hold is up.
+                    // start, and the lane starts itself when the hold is up. A `start at` node adds
+                    // a second gate — the track does not begin before its own time point — so the
+                    // later of the two wins: `start at 2:30` with a 5 s hold comes in at 2:30 even
+                    // when the handover lands at 2:00, and at 2:05 when the hold outlasts it.
                     let entry_wait = incoming.entry_wait();
                     let scheduled_start = incoming.transport_nodes().1;
                     if entry_wait > 0.0 {
                         incoming.set_playing(false);
-                        incoming.set_entry_due(self.session_s as f32 * 1_000.0 + entry_wait);
+                        let hold_due = self.session_s as f32 * 1_000.0 + entry_wait;
+                        incoming.set_entry_due(hold_due.max(scheduled_start));
                     } else if scheduled_start > 0.0 {
                         // The incoming lane runs to its own timetable; its start node brings it in.
                         incoming.set_playing(false);
@@ -2870,17 +2986,23 @@ impl Mixer {
                         curve_amount: crate::state::DEFAULT_CURVE_AMOUNT,
                         fade_in_s: 0.0,
                         fade_out_s: 0.0,
+                        play_from_s: 0.0,
+                        stop_at_s: f32::INFINITY,
                         duck_out_s: 0.0,
                         duck_in_s: 0.0,
                         duck_len_s: 1.0,
                         muffle_at_s: 0.0,
                         muffle_len_s: 0.0,
                         muffle_amount: 0.0,
+                        muffle_fade_in_s: 0.0,
+                        muffle_fade_out_s: 0.0,
                         muffle_coeff: 1.0,
                         muffle_state: [0.0; MAX_FILTER_CHANNELS],
                         thin_at_s: 0.0,
                         thin_len_s: 0.0,
                         thin_amount: 0.0,
+                        thin_fade_in_s: 0.0,
+                        thin_fade_out_s: 0.0,
                         thin_coeff: 1.0,
                         thin_state: [0.0; MAX_FILTER_CHANNELS],
                         volume_at_s: 0.0,
@@ -3045,6 +3167,18 @@ mod tests {
                 levels.push(last_sample(&out, self.mixer.channels));
             }
             levels
+        }
+    }
+
+    impl Mixer {
+        /// How much of its section a lane is blending in at a clip position, for tests that would
+        /// otherwise have to tell a muffled sine from a clean one by ear.
+        #[cfg(test)]
+        fn section_mix_for_test(&self, index: usize, position: f32) -> Option<f32> {
+            self.slots
+                .get(index)?
+                .as_ref()
+                .map(|slot| slot.muffle_mix_at(position))
         }
     }
 
@@ -3922,6 +4056,210 @@ mod tests {
     }
 
     #[test]
+    fn a_start_node_at_one_minute_puts_the_clip_fade_in_there() {
+        // The reported case: the lane's only node is `start at 1:00`, and the clip fade-in is the
+        // default 2 s. Nothing is heard before 1:00, and the ramp runs from 1:00 to 1:02 — the fade
+        // is not spent while the lane sits stopped.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 70);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_curve(FadeCurve::Linear);
+        harness.shared.track(0).set_fade_in_ms(2_000.0);
+        harness.shared.track(0).set_transport_nodes(0.0, 60_000.0);
+        harness.shared.track(0).set_transport_fades(0.0, 1_000.0);
+        harness.shared.track(0).set_playing(false);
+        harness.shared.set_playing(true);
+
+        let level = harness.render_blocks(6_400); // 64 s
+        let at = |ms: usize| level[ms / 10].abs() / QUIET;
+        assert!(at(59_000) < 0.02, "silent before 1:00: {}", at(59_000));
+        assert!(
+            (at(61_000) - 0.5).abs() < 0.2,
+            "halfway up the fade at 1:01: {}",
+            at(61_000)
+        );
+        assert!(at(63_000) > 0.9, "full level by 1:03: {}", at(63_000));
+    }
+
+    #[test]
+    fn a_clip_fade_in_starts_where_the_lane_starts_playing() {
+        // A lane brought in at 1 s must fade in *then*, not have spent its fade while it sat
+        // stopped at the top of its clip.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 6);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_curve(FadeCurve::Linear);
+        harness.shared.track(0).set_fade_in_ms(1_000.0);
+        harness.shared.track(0).set_transport_nodes(0.0, 1_000.0);
+        // The start node fades the lane in over its own length; keep that out of the way so the
+        // measurement is the clip fade alone.
+        harness.shared.track(0).set_transport_fades(0.0, 1.0);
+        // The lane is loaded but stopped: the start node is what brings it in.
+        harness.shared.track(0).set_playing(false);
+        harness.shared.set_playing(true);
+
+        let level = harness.render_blocks(250); // 2.5 s
+        let at = |ms: usize| level[ms / 10].abs() / QUIET;
+        // Silent until the start node, then a 1 s ramp from that point — not from the clip's top.
+        assert!(at(500) < 0.02, "silent before the start node: {}", at(500));
+        assert!(at(980) < 0.02, "still silent just before it: {}", at(980));
+        assert!(
+            (at(1_500) - 0.5).abs() < 0.15,
+            "halfway up a 1 s fade that began at the start point: {}",
+            at(1_500)
+        );
+        assert!(
+            at(2_300) > 0.9,
+            "full level once the ramp is done: {}",
+            at(2_300)
+        );
+    }
+
+    #[test]
+    fn a_clip_fade_out_ends_at_the_pause_point() {
+        // `pause at 1 s` with a 1 s fade-out: the lane is silent by the time it pauses, and it was
+        // at full level a second earlier — the ramp is aimed at the pause, not at the clip end.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 10);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_curve(FadeCurve::Linear);
+        harness.shared.track(0).set_fade_out_ms(1_000.0);
+        harness.shared.track(0).set_transport_nodes(2_000.0, 0.0);
+        harness.shared.track(0).set_transport_fades(1.0, 0.0);
+        harness.shared.set_playing(true);
+
+        let level = harness.render_blocks(200); // 2.0 s
+        let at = |ms: usize| level[ms / 10].abs() / QUIET;
+        assert!(
+            at(500) > 0.9,
+            "full level a second before the fade: {}",
+            at(500)
+        );
+        assert!(
+            (at(1_500) - 0.5).abs() < 0.15,
+            "halfway down in the middle of the fade at {}",
+            at(1_500)
+        );
+        assert!(
+            at(1_950) < 0.1,
+            "all but silent at the pause: {}",
+            at(1_950)
+        );
+    }
+
+    #[test]
+    fn section_edges_fall_back_to_the_built_in_edge() {
+        // 0 means "unchanged from before these fields existed"; an edge longer than the section is
+        // clamped to it, because a fade that never finishes arriving is not a fade.
+        assert_eq!(section_edges(4.0, 0.0, 0.0), (MUFFLE_EDGE_S, MUFFLE_EDGE_S));
+        assert_eq!(section_edges(4.0, 2.0, 3.0), (2.0, 3.0));
+        assert_eq!(section_edges(0.5, 9.0, 9.0), (0.5, 0.5));
+        assert_eq!(section_edges(4.0, 0.0, 1.0), (MUFFLE_EDGE_S, 1.0));
+    }
+
+    #[test]
+    fn a_section_can_have_its_own_edges() {
+        // The node's fade-in and fade-out lengths shape how the section arrives and leaves; 0
+        // keeps the built-in edge, so a preset written before them sounds unchanged.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 10);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_curve(FadeCurve::Linear);
+        // A 4 s muffle from 1 s, with a 2 s fade-in and a 2 s fade-out.
+        harness
+            .shared
+            .track(0)
+            .set_muffle(1_000.0, 4_000.0, 1.0, 2_000.0, 2_000.0);
+        harness.shared.set_playing(true);
+        // One block fills the lane: the audio thread builds a slot when it sees the load command.
+        harness.render_blocks(1);
+
+        // The mix the section blends in: 0 before it, ~0.5 halfway up the 2 s edge, 1 in the middle.
+        let mix = |position: f32| {
+            harness
+                .mixer
+                .section_mix_for_test(0, position)
+                .expect("lane 0")
+        };
+        assert!(mix(0.5) < 0.01, "before the section: {}", mix(0.5));
+        assert!(
+            (mix(2.0) - 0.5).abs() < 0.12,
+            "halfway up a 2 s fade-in at {}",
+            mix(2.0)
+        );
+        assert!(mix(3.0) > 0.95, "fully closed in the middle: {}", mix(3.0));
+        assert!(
+            (mix(4.0) - 0.5).abs() < 0.12,
+            "halfway down the 2 s fade-out at {}",
+            mix(4.0)
+        );
+    }
+
+    #[test]
+    fn a_pause_that_comes_before_the_start_point_does_not_stop_the_lane_from_starting() {
+        // The ladder is a timetable, so a pause earlier in the run is spent by the time the lane is
+        // due to start: `pause at 1 s THEN start at 2 s` is a lane that plays from 2 s.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 6);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_transport_fades(0.0, 1.0);
+        harness
+            .shared
+            .track(0)
+            .set_transport_nodes(1_000.0, 2_000.0);
+        harness.shared.track(0).set_playing(false);
+        harness.shared.set_playing(true);
+
+        let level = harness.render_blocks(300); // 3 s
+        let at = |ms: usize| level[ms / 10].abs() / QUIET;
+        assert!(at(500) < 0.02, "silent before the start point: {}", at(500));
+        assert!(
+            at(1_500) < 0.02,
+            "the pause was spent, not applied: {}",
+            at(1_500)
+        );
+        assert!(
+            at(2_500) > 0.9,
+            "playing after the start point: {}",
+            at(2_500)
+        );
+    }
+
+    #[test]
+    fn a_pause_node_holds_a_running_lane_and_a_start_node_lets_it_go_again() {
+        // The pair is one mechanism: the pause freezes the playhead where it is, the start resumes
+        // from that same frame rather than from the top of the clip.
+        let mut harness = Harness::new(1);
+        harness.load_dc(0, QUIET, RATE as usize * 6);
+        harness.shared.track(0).set_ramp_ms(1.0);
+        harness.shared.track(0).set_transport_fades(10.0, 10.0);
+        harness
+            .shared
+            .track(0)
+            .set_transport_nodes(1_000.0, 2_000.0);
+        harness.shared.set_playing(true);
+
+        harness.render_blocks(150); // 1.5 s: the pause has fired and frozen the playhead
+        let frozen = harness.shared.track(0).position_s();
+        assert!(
+            !harness.shared.track(0).playing(),
+            "the pause stopped the lane"
+        );
+        harness.render_blocks(40); // 1.9 s: still inside the pause
+        let held = harness.shared.track(0).position_s();
+        assert!(
+            (held - frozen).abs() < 0.02,
+            "the playhead is frozen at {frozen}s, not {held}s"
+        );
+        harness.render_blocks(50); // 2.4 s: the start has fired
+        assert!(harness.shared.track(0).playing(), "the start resumed it");
+        assert!(
+            harness.shared.track(0).position_s() > frozen,
+            "and it resumed from where it froze, not from the top"
+        );
+    }
+
+    #[test]
     fn a_loaded_lane_waits_for_its_own_play_button() {
         let mut engine = Engine::headless();
         engine
@@ -4057,6 +4395,39 @@ mod tests {
         engine.set_track_fades(0, 3_000.0, 1_000.0).unwrap();
         let (fade_in, fade_out) = fades(&engine, 0);
         assert!((fade_in - 1_500.0).abs() < 1.0 && (fade_out - 500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_lane_reports_the_curve_it_was_given() {
+        // The window picks a curve from a button and draws from what comes back: a curve that the
+        // engine stored but does not report reads as "it snapped back to the default".
+        let mut engine = Engine::headless();
+        engine.load_audio(0, clip(5.0)).unwrap();
+        assert_eq!(
+            engine.view().tracks[0].curve,
+            FadeCurve::Decibel,
+            "the default"
+        );
+
+        for curve in [
+            FadeCurve::Custom,
+            FadeCurve::Linear,
+            FadeCurve::EqualPower,
+            FadeCurve::Custom,
+        ] {
+            engine.set_track_curve(0, curve).unwrap();
+            assert_eq!(
+                engine.view().tracks[0].curve,
+                curve,
+                "{curve:?} survives the view"
+            );
+        }
+
+        engine.set_track_curve(0, FadeCurve::Custom).unwrap();
+        engine.set_track_curve_amount(0, 0.7).unwrap();
+        let track = &engine.view().tracks[0];
+        assert_eq!(track.curve, FadeCurve::Custom);
+        assert!((track.curve_amount - 0.7).abs() < 1e-6);
     }
 
     #[test]
@@ -4257,7 +4628,10 @@ mod tests {
         assert!(bright > 0.2, "a 0.4 sine sits near 0.28 RMS: {bright}");
 
         // Muffle from 0.5 s to the end of the clip, at 90% intensity.
-        harness.shared.track(0).set_muffle(500.0, 3_500.0, 0.9);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(500.0, 3_500.0, 0.9, 0.0, 0.0);
         let muffled = harness.render_rms(100);
         let dark = muffled[muffled.len() - 1];
         assert!(
@@ -4266,7 +4640,10 @@ mod tests {
         );
 
         // Lifting the marker brings the tone back, so the section is not a one-way door.
-        harness.shared.track(0).set_muffle(0.0, 3_500.0, 0.9);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(0.0, 3_500.0, 0.9, 0.0, 0.0);
         let restored = harness.render_rms(20);
         let back = restored[restored.len() - 1];
         assert!(
@@ -4287,7 +4664,10 @@ mod tests {
         let open = harness.render_rms(40);
         let plain = open[open.len() - 1];
 
-        harness.shared.track(0).set_muffle(500.0, 3_500.0, 0.9);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(500.0, 3_500.0, 0.9, 0.0, 0.0);
         let muffled = harness.render_rms(100);
         let low = muffled[muffled.len() - 1];
         assert!(
@@ -4303,7 +4683,10 @@ mod tests {
         harness.load_samples(0, Harness::tone(8_000.0, 0.4, 2.0));
         harness.shared.track(0).set_ramp_ms(1.0);
         harness.shared.set_playing(true);
-        harness.shared.track(0).set_muffle(1_000.0, 1_000.0, 0.0);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(1_000.0, 1_000.0, 0.0, 0.0, 0.0);
 
         let level = harness.render_rms(40);
         // The first blocks include the master's own 60 ms fade-in at start, so measure after it.
@@ -4327,6 +4710,8 @@ mod tests {
             target: None,
             entry: None,
             db: 0.0,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
         }
     }
 
@@ -4553,7 +4938,10 @@ mod tests {
         harness.load_samples(0, Harness::tone(100.0, 0.4, 4.0));
         harness.shared.track(0).set_ramp_ms(1.0);
         harness.shared.track(0).set_curve(FadeCurve::Linear);
-        harness.shared.track(0).set_thin(500.0, 3_500.0, 0.9);
+        harness
+            .shared
+            .track(0)
+            .set_thin(500.0, 3_500.0, 0.9, 0.0, 0.0);
         harness.shared.set_playing(true);
 
         let level = harness.render_rms(100);
@@ -4567,7 +4955,10 @@ mod tests {
         let mut harness = Harness::new(1);
         harness.load_samples(0, Harness::tone(8_000.0, 0.4, 4.0));
         harness.shared.track(0).set_ramp_ms(1.0);
-        harness.shared.track(0).set_thin(500.0, 3_500.0, 0.9);
+        harness
+            .shared
+            .track(0)
+            .set_thin(500.0, 3_500.0, 0.9, 0.0, 0.0);
         harness.shared.set_playing(true);
         let level = harness.render_rms(100);
         let bright = level[level.len() - 1];
@@ -4584,8 +4975,14 @@ mod tests {
         let mut harness = Harness::new(1);
         harness.load_samples(0, Harness::tone(700.0, 0.4, 4.0));
         harness.shared.track(0).set_ramp_ms(1.0);
-        harness.shared.track(0).set_muffle(500.0, 3_500.0, 0.3);
-        harness.shared.track(0).set_thin(500.0, 3_500.0, 0.3);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(500.0, 3_500.0, 0.3, 0.0, 0.0);
+        harness
+            .shared
+            .track(0)
+            .set_thin(500.0, 3_500.0, 0.3, 0.0, 0.0);
         harness.shared.set_playing(true);
         let level = harness.render_rms(100);
         assert!(
@@ -5179,22 +5576,262 @@ mod tests {
         );
     }
 
+    /// A lane whose ladder is the given nodes, rendered alongside a handover from lane 0.
+    fn render_handover_into(hold: Vec<MarkerSpec>, at_ms: f32, blocks: usize) -> Vec<f32> {
+        let mut engine = Engine::headless();
+        engine
+            .load_audio(0, test_tone(48_000, 1, 60.0))
+            .expect("load");
+        engine
+            .load_audio(1, test_tone(48_000, 1, 60.0))
+            .expect("load");
+        engine
+            .set_markers(
+                0,
+                vec![MarkerSpec {
+                    kind: MarkerKind::Handover,
+                    relation: MarkerRelation::At,
+                    at_ms,
+                    len_ms: 500.0,
+                    target: Some(1),
+                    ..marker(MarkerKind::Handover, MarkerRelation::At)
+                }],
+            )
+            .expect("handover");
+        engine.set_markers(1, hold).expect("incoming ladder");
+        let rings = engine
+            ._test_rings
+            .take()
+            .expect("headless keeps the ring ends");
+        let mut mixer = Mixer::new(1, f64::from(RATE), rings._cmd_rx, rings._recycled_tx);
+        engine.set_playing(true);
+        let mut playing: Vec<f32> = Vec::new();
+        for block in 0..blocks {
+            let mut out = vec![0.0f32; BLOCK * mixer.channels];
+            mixer.render(&mut out, &engine.shared);
+            if engine.shared.track(1).playing() {
+                playing.push(block as f32 * 0.01);
+            }
+        }
+        playing
+    }
+
     #[test]
-    fn a_run_starts_a_waiting_lane_once_its_hold_is_up() {
+    fn a_handover_into_a_waiting_lane_keeps_it_silent_for_the_whole_hold() {
+        // The user's first case: track 1 hands over at 1 s, track 2 opens with `wait 10 s`.
+        let playing = render_handover_into(
+            vec![MarkerSpec {
+                kind: MarkerKind::Wait,
+                relation: MarkerRelation::At,
+                at_ms: 0.0,
+                len_ms: 10_000.0,
+                ..marker(MarkerKind::Wait, MarkerRelation::At)
+            }],
+            1_000.0,
+            1_400,
+        );
+        let first = playing.first().copied().expect("track 2 starts eventually");
+        assert!(
+            (10.0..12.0).contains(&first),
+            "track 2 started at {first}s, so it did not wait out a 10 s hold after a 1 s handover"
+        );
+    }
+
+    /// A `start at` node with a hold under it, as the user's second case has them.
+    fn start_and_hold(start_at_ms: f32, hold_ms: f32) -> Vec<MarkerSpec> {
+        vec![
+            MarkerSpec {
+                kind: MarkerKind::Start,
+                relation: MarkerRelation::At,
+                at_ms: start_at_ms,
+                len_ms: 1_000.0,
+                ..marker(MarkerKind::Start, MarkerRelation::At)
+            },
+            MarkerSpec {
+                kind: MarkerKind::Wait,
+                relation: MarkerRelation::And,
+                at_ms: 0.0,
+                len_ms: hold_ms,
+                ..marker(MarkerKind::Wait, MarkerRelation::And)
+            },
+        ]
+    }
+
+    #[test]
+    fn a_hold_above_a_start_node_still_delays_the_lane() {
+        // The start node makes no sound, so it does not end the hold — which is what the old
+        // "first node only" rule got wrong: with the start above the wait, the lane came in with no
+        // wait at all. Here the hold is the later gate, so it is the one that decides.
+        let playing = render_handover_into(start_and_hold(2_000.0, 5_000.0), 300.0, 800);
+        let first = playing.first().copied().expect("track 2 starts eventually");
+        assert!(
+            (5.0..6.5).contains(&first),
+            "track 2 started at {first}s: a 5 s hold outlasts a 2 s start point"
+        );
+    }
+
+    #[test]
+    fn a_start_node_is_never_undercut_by_a_shorter_hold() {
+        // "START the track AT that time point" is a floor: a 5 s hold cannot bring a lane in at
+        // 5.3 s when its ladder says it starts at 8 s. The later gate wins.
+        let playing = render_handover_into(start_and_hold(8_000.0, 5_000.0), 300.0, 1_000);
+        let first = playing.first().copied().expect("track 2 starts eventually");
+        assert!(
+            (7.9..9.0).contains(&first),
+            "track 2 started at {first}s, before its own start node at 8 s"
+        );
+    }
+
+    #[test]
+    fn a_start_node_and_a_wait_behave_the_same_in_either_order() {
+        // The ladder is a schedule, not a recipe: "start at, then wait" and "wait, then start at"
+        // describe the same lane, so the order must not change when it comes in.
+        let start_first = render_handover_into(start_and_hold(4_000.0, 2_000.0), 300.0, 700);
+        let wait_first = render_handover_into(
+            vec![
+                MarkerSpec {
+                    kind: MarkerKind::Wait,
+                    relation: MarkerRelation::At,
+                    at_ms: 0.0,
+                    len_ms: 2_000.0,
+                    ..marker(MarkerKind::Wait, MarkerRelation::At)
+                },
+                MarkerSpec {
+                    kind: MarkerKind::Start,
+                    relation: MarkerRelation::And,
+                    at_ms: 4_000.0,
+                    len_ms: 1_000.0,
+                    ..marker(MarkerKind::Start, MarkerRelation::And)
+                },
+            ],
+            300.0,
+            700,
+        );
+        let a = start_first
+            .first()
+            .copied()
+            .expect("starts in the first order");
+        let b = wait_first
+            .first()
+            .copied()
+            .expect("starts in the second order");
+        assert!(
+            (a - b).abs() < 0.02,
+            "the two orders started at {a}s and {b}s; the ladder is a schedule, so they must match"
+        );
+    }
+
+    #[test]
+    fn a_wait_holding_a_lane_does_not_touch_the_lane_it_came_from() {
+        // The buffer belongs to the lane it sits on. Track 1 keeps running its own clip until its
+        // handover point, and nothing about track 2's wait reaches back into it.
+        let mut engine = Engine::headless();
+        engine
+            .load_audio(0, test_tone(48_000, 1, 60.0))
+            .expect("load");
+        engine
+            .load_audio(1, test_tone(48_000, 1, 60.0))
+            .expect("load");
+        engine
+            .set_markers(
+                0,
+                vec![MarkerSpec {
+                    kind: MarkerKind::Handover,
+                    relation: MarkerRelation::At,
+                    at_ms: 1_000.0,
+                    len_ms: 500.0,
+                    target: Some(1),
+                    ..marker(MarkerKind::Handover, MarkerRelation::At)
+                }],
+            )
+            .expect("handover");
+        engine
+            .set_markers(
+                1,
+                vec![MarkerSpec {
+                    kind: MarkerKind::Wait,
+                    relation: MarkerRelation::At,
+                    at_ms: 0.0,
+                    len_ms: 10_000.0,
+                    ..marker(MarkerKind::Wait, MarkerRelation::At)
+                }],
+            )
+            .expect("hold");
+        let rings = engine
+            ._test_rings
+            .take()
+            .expect("headless keeps the ring ends");
+        let mut mixer = Mixer::new(1, f64::from(RATE), rings._cmd_rx, rings._recycled_tx);
+        engine.set_playing(true);
+        for _ in 0..400 {
+            let mut out = vec![0.0f32; BLOCK * mixer.channels];
+            mixer.render(&mut out, &engine.shared);
+        }
+        // Four seconds in: track 1 has handed over and left (silenced by the crossfade), track 2 is
+        // still in its buffer, and neither lane is *playing* silently — the hold stops a track, it
+        // does not mute one.
+        let held = engine.shared.track(1);
+        assert!(!held.playing(), "track 2 is stopped, not muted");
+        assert!(
+            !held.silenced(),
+            "the hold is the transport, not the silence switch"
+        );
+    }
+
+    #[test]
+    fn a_wait_after_an_audible_node_is_spacing_not_a_hold() {
+        // Only waits above the sound are an entry hold: `muffle THEN wait` spaces out the nodes
+        // below it and must not delay the lane's entry from a handover.
+        assert_eq!(
+            entry_hold(&[
+                marker(MarkerKind::Muffle, MarkerRelation::At),
+                MarkerSpec {
+                    kind: MarkerKind::Wait,
+                    relation: MarkerRelation::Then,
+                    len_ms: 9_000.0,
+                    ..marker(MarkerKind::Wait, MarkerRelation::Then)
+                },
+            ]),
+            0.0
+        );
+        // Several waits stack, and a pause in between does not break the run.
+        assert_eq!(
+            entry_hold(&[
+                MarkerSpec {
+                    kind: MarkerKind::Wait,
+                    relation: MarkerRelation::At,
+                    len_ms: 2_000.0,
+                    ..marker(MarkerKind::Wait, MarkerRelation::At)
+                },
+                marker(MarkerKind::Pause, MarkerRelation::Then),
+                MarkerSpec {
+                    kind: MarkerKind::Wait,
+                    relation: MarkerRelation::Then,
+                    len_ms: 3_000.0,
+                    ..marker(MarkerKind::Wait, MarkerRelation::Then)
+                },
+            ]),
+            5_000.0
+        );
+    }
+
+    #[test]
+    fn a_run_never_starts_a_lane_that_waits_for_a_handover() {
+        // The hold is for a handover, not a self-start: a lane with a leading wait used to begin on
+        // its own one hold-length after anything else started, which read as a track starting
+        // unprompted five seconds into the mix.
         let mut harness = Harness::new(1);
         harness.load_dc(0, QUIET, RATE as usize * 4);
-        // The lane is ready but holding: the hold is measured from the top of the run.
         harness.shared.track(0).set_playing(false);
         harness.shared.track(0).set_entry_wait(500.0);
         harness.shared.set_playing(true);
 
         harness.render_blocks(30); // 0.3 s
         assert!(!harness.shared.track(0).playing(), "still holding 0.3 s in");
-
-        harness.render_blocks(60); // past 0.5 s
+        harness.render_blocks(570); // six seconds, long past the 0.5 s hold
         assert!(
-            harness.shared.track(0).playing(),
-            "the hold is up, so the lane joins"
+            !harness.shared.track(0).playing(),
+            "a lane that waits for its entry stays stopped until something hands over to it"
         );
     }
 
@@ -5861,7 +6498,10 @@ mod tests {
         harness.shared.set_playing(true);
         harness.shared.track(1).set_silenced(true);
         harness.shared.track(1).set_playing(false);
-        harness.shared.track(0).set_muffle(2_000.0, 2_000.0, 0.6);
+        harness
+            .shared
+            .track(0)
+            .set_muffle(2_000.0, 2_000.0, 0.6, 0.0, 0.0);
         harness
             .shared
             .track(0)

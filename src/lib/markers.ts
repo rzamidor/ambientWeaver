@@ -34,6 +34,28 @@ export const UNIQUE_KINDS: MarkerKind[] = [
 /** Node kinds that move the transport rather than shape the sound. */
 export const TRANSPORT_KINDS: MarkerKind[] = ["Pause", "Start"];
 
+/**
+ * One line about what a node does, shown on hover.
+ *
+ * A tooltip is the only place a new user can learn the difference between `thin` and `muffle`
+ * without reading the manual, so each line says what happens to the sound, not what the node is
+ * called.
+ */
+export const KIND_HELP: Record<MarkerKind, string> = {
+  Duck:
+    "quiets this lane for a while, then brings it back — a swell of rain under a conversation",
+  Muffle:
+    "drops the top end so the lane sounds like it is behind a wall, then opens up again",
+  Thin: "removes the low end — a bass bed turned into a thin hiss",
+  Volume: "moves this lane's fader to another level over a set time, and leaves it there",
+  Handover:
+    "hands the mix over to another lane and fades this one out — a crossfade between two lanes",
+  Wait: "a buffer: it stops this track for that long — at the top of the ladder it delays the whole track, lower down it only spaces out the nodes under it",
+  Pause: "stops this lane at a point and fades it out on the way",
+  Start: "starts this lane at a point, ramping up so it does not click",
+  SwitchTo: "jumps this lane's playlist to another entry, which then keeps playing in order",
+};
+
 export function kindLabel(kind: MarkerKind): string {
   switch (kind) {
     case "Pause":
@@ -69,6 +91,10 @@ export function newMarker(kind: MarkerKind, relation: MarkerRelation, atMs = 0):
     kind,
     relation,
     at_ms: atMs,
+    // A section arrives and leaves over a curve edge; these are the node's own, and 0 means "use
+    // the built-in one", which is what a preset written before they existed carries.
+    fade_in_ms: kind === "Muffle" || kind === "Thin" ? 500 : 0,
+    fade_out_ms: kind === "Muffle" || kind === "Thin" ? 500 : 0,
     wait_ms: 2_000,
     len_ms: lenMs,
     ramp_ms: kind === "Duck" ? 1_000 : 0,
@@ -92,16 +118,53 @@ export function normalizeChain(markers: MarkerSpec[]): MarkerSpec[] {
   });
 }
 
+/**
+ * What the lane already is, so a new node starts from here rather than from zero.
+ *
+ * Every field is a way a fresh node used to be wrong: a `handover` anchored at 0:00 handed the mix
+ * over the instant it was added, a `switch to` reset the playlist to its first track, and a
+ * `volume` jumped the lane to −6 dB whatever it was doing.
+ */
+export type LadderContext = {
+  /** The lane's playhead, in clip milliseconds. */
+  atMs: number;
+  /** The clip's length, to keep the new node inside it. */
+  durationMs: number;
+  /** The lane's gain now, in dB. */
+  gainDb: number;
+  /** The playlist entry playing now, or 0 when none is. */
+  playlistIndex: number;
+  /** How many entries the lane's playlist has (0 when it has no folder). */
+  playlistLen: number;
+};
+
 /** Add a node, or explain why it cannot be added (one per kind, except waits). */
 export function addNode(
   markers: MarkerSpec[],
   kind: MarkerKind,
+  context: LadderContext,
 ): { markers: MarkerSpec[] } | { error: string } {
   if (UNIQUE_KINDS.includes(kind) && markers.some((marker) => marker.kind === kind)) {
     return { error: `this lane already has a ${kindLabel(kind)}; remove it first` };
   }
   const relation: MarkerRelation = markers.length > 0 ? "Then" : "At";
-  return { markers: normalizeChain([...markers, newMarker(kind, relation)]) };
+  const atMs = Math.min(Math.max(0, context.atMs), Math.max(0, context.durationMs));
+  const fresh = newMarker(kind, relation, Math.round(atMs));
+  return {
+    markers: normalizeChain([
+      ...markers,
+      {
+        ...fresh,
+        // A `switch to` means "skip ahead"; landing back on the current entry would re-start it.
+        entry:
+          kind === "SwitchTo" && context.playlistLen > 1
+            ? (context.playlistIndex + 1) % context.playlistLen
+            : fresh.entry,
+        // A `volume` node moves from where the lane is, not from an arbitrary −6 dB.
+        db: kind === "Volume" ? Math.round(context.gainDb * 10) / 10 : fresh.db,
+      },
+    ]),
+  };
 }
 
 /** Remove the node at `index`. */

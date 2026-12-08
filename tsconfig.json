@@ -5,6 +5,10 @@
   "exclude": ["tests/**"],
   "compilerOptions": {
     "allowJs": true,
+    // `src/lib/*.ts` imports each other with explicit `.ts` extensions so Node's runner (which has
+    // no bundler) can resolve them; Vite and svelte-check accept the same form.
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "checkJs": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,

@@ -2,6 +2,7 @@
 //! returns a snapshot. The audio engine stays the single source of truth — the frontend holds
 //! no authoritative mixer state.
 
+mod expose;
 mod mcp;
 mod output;
 mod playlist;
@@ -12,13 +13,43 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ambientweaver_audio::{
     DeviceInfo, DeviceMonitor, Engine, EngineConfig, FadeCurve, MAX_SESSION_BYTES, MAX_TRACKS,
     MarkerSpec, MixerView, OutputDevices, OutputStatus, PinnedOutput, Preset, TrackAudio,
-    decode_file,
+    decode_file, list_output_devices,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 /// 512 frames ≈ 10 ms at 48 kHz, inside the plan's 256–512 frame target.
 const BUFFER_FRAMES: u32 = 512;
+/// Env override for that block size. A virtual cable, a Bluetooth headset or a busy Windows audio
+/// service can need a longer block than the device reports as its default; without this the only
+/// cure for crackle was a rebuild.
+const BUFFER_FRAMES_ENV: &str = "AMBIENTWEAVER_BUFFER_FRAMES";
+
+/// The block size to open with: the default, unless the environment asks for another within
+/// reason. Out of range is clamped rather than refused — a bigger block only costs latency, and a
+/// glide that crackles is not worth honouring to the frame.
+fn buffer_frames() -> u32 {
+    match std::env::var(BUFFER_FRAMES_ENV) {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(frames) => {
+                let clamped = frames.clamp(64, 8192);
+                if clamped != frames {
+                    eprintln!(
+                        "ambientWeaver: {BUFFER_FRAMES_ENV}={frames} is outside 64…8192, using {clamped}"
+                    );
+                }
+                clamped
+            }
+            Err(_) => {
+                eprintln!(
+                    "ambientWeaver: {BUFFER_FRAMES_ENV}={text:?} is not a number, using {BUFFER_FRAMES}"
+                );
+                BUFFER_FRAMES
+            }
+        },
+        Err(_) => BUFFER_FRAMES,
+    }
+}
 /// Event the window listens to for device changes, so the picker updates without polling.
 const OUTPUT_EVENT: &str = "output-changed";
 
@@ -33,6 +64,9 @@ struct AppState {
     output: Mutex<Outputs>,
     /// One sentence about the MCP listener: where it listens, or why it does not.
     mcp: Mutex<String>,
+    /// The two expose switches. Locked *before* `output` when both are needed, never the other way
+    /// round, so a switch and a device change cannot deadlock.
+    expose: Mutex<Expose>,
     /// The running app, once the window exists, so device changes can be pushed to it.
     app: OnceLock<AppHandle>,
     /// Reports device changes for the life of the app.
@@ -47,6 +81,26 @@ struct Outputs {
     devices: Option<OutputDevices>,
     /// What the stream is open on: `Some(None)` is the system default, `None` is no stream.
     open: Option<Option<String>>,
+}
+
+/// What the two expose switches are doing.
+struct Expose {
+    /// Whether this build and this sound server can do it at all, and why not when they cannot.
+    probe: expose::ExposeStatus,
+    /// The mix is playing into the virtual device rather than the speakers.
+    output: bool,
+    /// The device the mix played on before it was sent there, to put back when it is switched off.
+    previous_pin: Option<PinnedOutput>,
+}
+
+impl Expose {
+    fn new() -> Self {
+        Self {
+            probe: expose::probe(),
+            output: false,
+            previous_pin: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +118,7 @@ impl AppState {
                 pinned: output::load_pinned(),
                 ..Outputs::default()
             }),
+            expose: Mutex::new(Expose::new()),
             mcp: Mutex::new("not started".to_owned()),
             app: OnceLock::new(),
             monitor: OnceLock::new(),
@@ -72,6 +127,113 @@ impl AppState {
             eprintln!("ambientWeaver: audio unavailable: {err}");
         }
         state
+    }
+
+    /// What the expose switches should show right now.
+    ///
+    /// One `pactl` listing, which is why this rides on `audio_status` (read on mount and on device
+    /// changes) and never on the polled view.
+    fn expose_status(&self) -> expose::ExposeStatus {
+        let Ok(state) = self.expose.lock() else {
+            return expose::ExposeStatus::unsupported("the expose state is locked");
+        };
+        let mut status = expose::status(&state.probe);
+        if status.available {
+            // A sound server that restarted took the modules with it: reporting the switch as on
+            // would be a lie about where the mix is playing.
+            status.output = state.output && expose::sink_exists();
+        }
+        status
+    }
+
+    /// Turn one of the two switches on or off. Blocking (`pactl` and a device open), so the command
+    /// that calls it is async.
+    fn set_exposed(&self, kind: expose::Exposed, on: bool) -> Result<expose::ExposeStatus, String> {
+        let mut state = self
+            .expose
+            .lock()
+            .map_err(|_| "expose lock poisoned".to_owned())?;
+        if !state.probe.available {
+            return Err(state
+                .probe
+                .reason
+                .clone()
+                .unwrap_or_else(|| "this build cannot publish audio devices".to_owned()));
+        }
+        match kind {
+            expose::Exposed::Microphone => {
+                if on {
+                    expose::ensure_microphone()?;
+                } else {
+                    // The sink stays while the mix is playing into it.
+                    expose::remove(true, !state.output)?;
+                }
+            }
+            expose::Exposed::Output => {
+                if on {
+                    let id = expose::ensure_sink()?;
+                    // The new sink is not in the cached device list yet, and `target` would fall
+                    // back to the system default for a device it has not seen.
+                    let devices = list_output_devices().ok();
+                    let mut outputs = self
+                        .output
+                        .lock()
+                        .map_err(|_| "output lock poisoned".to_owned())?;
+                    if devices.is_some() {
+                        outputs.devices = devices;
+                    }
+                    if !state.output {
+                        state.previous_pin = outputs.pinned.clone();
+                    }
+                    outputs.pinned = Some(PinnedOutput {
+                        id,
+                        name: expose::SINK_LABEL.to_owned(),
+                    });
+                    let moved = self.reconcile_locked(&mut outputs, true);
+                    drop(outputs);
+                    self.notify_output();
+                    moved?;
+                    state.output = true;
+                } else {
+                    let microphone = expose::status(&state.probe).microphone;
+                    expose::remove(false, !microphone)?;
+                    // Back where the mix was, unless the user has since chosen a device themselves.
+                    let previous = state.previous_pin.take();
+                    let mut outputs = self
+                        .output
+                        .lock()
+                        .map_err(|_| "output lock poisoned".to_owned())?;
+                    outputs.pinned = previous;
+                    let moved = self.reconcile_locked(&mut outputs, true);
+                    drop(outputs);
+                    self.notify_output();
+                    moved?;
+                    state.output = false;
+                }
+            }
+        }
+        let mut status = expose::status(&state.probe);
+        status.output = state.output;
+        Ok(status)
+    }
+
+    /// Choose which microphone is played into the virtual device, or `None` for the mix alone.
+    fn set_voice(&self, name: Option<String>) -> Result<expose::ExposeStatus, String> {
+        let state = self
+            .expose
+            .lock()
+            .map_err(|_| "expose lock poisoned".to_owned())?;
+        if !state.probe.available {
+            return Err(state
+                .probe
+                .reason
+                .clone()
+                .unwrap_or_else(|| "this build cannot publish audio devices".to_owned()));
+        }
+        expose::set_mix_source(name.as_deref())?;
+        let mut status = expose::status(&state.probe);
+        status.output = state.output;
+        Ok(status)
     }
 
     /// Bring the stream in line with the choice and what is connected: the pinned device while it
@@ -127,7 +289,7 @@ impl AppState {
     ) -> Result<Vec<String>, String> {
         let config = EngineConfig {
             device: target.clone(),
-            buffer_frames: Some(BUFFER_FRAMES),
+            buffer_frames: Some(buffer_frames()),
         };
         let mut guard = self
             .audio
@@ -288,6 +450,7 @@ impl AppState {
                     .as_ref()
                     .map(|engine| engine.device_info().clone()),
                 mcp: self.mcp(),
+                expose: self.expose_status(),
             },
             Err(_) => AudioStatus {
                 version: env!("CARGO_PKG_VERSION"),
@@ -295,6 +458,7 @@ impl AppState {
                 error: Some("audio engine lock poisoned".to_owned()),
                 device: None,
                 mcp: self.mcp(),
+                expose: self.expose_status(),
             },
         }
     }
@@ -309,6 +473,8 @@ struct AudioStatus {
     device: Option<DeviceInfo>,
     /// What the MCP listener is doing, so the window can explain an agent that cannot connect.
     mcp: String,
+    /// The two expose switches: whether this system can publish devices, and which are on.
+    expose: expose::ExposeStatus,
 }
 
 fn with_engine<T>(
@@ -339,6 +505,27 @@ fn audio_status(state: State<'_, SharedState>) -> Result<AudioStatus, String> {
 #[tauri::command(async)]
 fn reopen_audio(state: State<'_, SharedState>) -> Result<(), String> {
     state.reconcile(true).map(|_| ())
+}
+
+/// Turn the virtual output device or the virtual microphone on or off.
+/// Off the main thread: it runs `pactl` and reopens the output stream on the new device.
+#[tauri::command(async)]
+fn set_exposed(
+    state: State<'_, SharedState>,
+    kind: expose::Exposed,
+    on: bool,
+) -> Result<expose::ExposeStatus, String> {
+    state.set_exposed(kind, on)
+}
+
+/// Choose the microphone that is mixed into the virtual microphone, or none.
+/// Off the main thread: it runs `pactl` twice and may create the virtual device.
+#[tauri::command(async)]
+fn set_voice(
+    state: State<'_, SharedState>,
+    source: Option<String>,
+) -> Result<expose::ExposeStatus, String> {
+    state.set_voice(source)
 }
 
 /// The devices on offer, the saved choice, and where the mix is playing.
@@ -733,6 +920,8 @@ pub fn run() {
             reopen_audio,
             output_status,
             select_output_device,
+            set_exposed,
+            set_voice,
             mixer_view,
             track_peaks,
             set_master_gain,

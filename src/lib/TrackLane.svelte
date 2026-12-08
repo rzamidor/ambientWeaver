@@ -2,14 +2,15 @@
   import { onDestroy } from "svelte";
   import Waveform from "$lib/Waveform.svelte";
   import { api } from "$lib/api";
-  import { maxFadeMs } from "$lib/fade-drag";
+  import { clampFadePair, maxFadeMs, type FadeSide } from "$lib/fade-drag";
   import MarkerLadder from "$lib/MarkerLadder.svelte";
+  import CurvePicker from "$lib/CurvePicker.svelte";
+  import NumberSlider from "$lib/NumberSlider.svelte";
   import { anchorOnTop, ownsTime } from "$lib/markers";
   import { atEnd, headerLabel } from "$lib/playlist";
   import { meterWidth } from "$lib/meters";
   import { formatTime, parseSeek } from "$lib/time";
   import {
-    FADE_CURVES,
     type FadeCurve,
     type MarkerKind,
     type MarkerRelation,
@@ -154,9 +155,7 @@
    * pointer being released — hands the slider back to the poll.
    */
   let gainEcho = $state<number | null>(null);
-  let curveEcho = $state<number | null>(null);
   const shownGain = $derived(gainEcho ?? track.gain_db);
-  const shownCurve = $derived(curveEcho ?? track.curve_amount);
 
   /** Typed playhead field: mirrors the poll unless the user is editing it. */
   let seekText = $state("0:00");
@@ -245,20 +244,38 @@
    * They are not followed by a refresh: a drag produces a value per pointer move and the poll
    * already brings the settled ones back.
    */
-  function setFades(fadeInMs: number, fadeOutMs: number): void {
-    fadeEcho = { fadeIn: fadeInMs, fadeOut: fadeOutMs };
+  function setFades(faded: FadeSide, fadeInMs: number, fadeOutMs: number): void {
+    // One rule for the pair: the side just moved keeps its room, the other gives way. Nothing can
+    // make the fade-in end after the fade-out starts.
+    const pair = clampFadePair(faded, fadeInMs, fadeOutMs, durationMs);
+    fadeEcho = { fadeIn: pair.fadeInMs, fadeOut: pair.fadeOutMs };
     void api
-      .setTrackFadeTimes(track.slot, fadeInMs, fadeOutMs)
+      .setTrackFadeTimes(track.slot, pair.fadeInMs, pair.fadeOutMs)
       .catch((err) => onError(String(err)));
   }
 
-  const curveLabel: Record<FadeCurve, string> = {
-    Decibel: "decibel (−60 dB)",
-    Exponential: "exponential",
-    EqualPower: "equal-power",
-    Linear: "linear",
-    Custom: "custom (shape knob)",
-  };
+  /** The shape already asked for, so a drag sends one command per move instead of two. */
+  let sentCurve: FadeCurve | null = null;
+
+  /**
+   * Set the curve, and its shape when there is one.
+   *
+   * A preset keeps whatever knob the lane already had, so switching away and back does not lose a
+   * hand-drawn shape. Dragging the dot re-sends only the amount: two chained commands per pointer
+   * move could land out of order and make the curve twitch back and forth under the finger.
+   */
+  function setCurve(curve: FadeCurve, amount: number): void {
+    if (sentCurve === curve || track.curve === curve) {
+      sentCurve = curve;
+      void api.setTrackCurveAmount(track.slot, amount).catch((err) => onError(String(err)));
+      return;
+    }
+    sentCurve = curve;
+    void api
+      .setTrackCurve(track.slot, curve)
+      .then(() => api.setTrackCurveAmount(track.slot, amount))
+      .catch((err) => onError(String(err)));
+  }
 </script>
 
 <section
@@ -322,7 +339,7 @@
       {peaks}
       fadeInMs={shownFadeIn}
       fadeOutMs={shownFadeOut}
-      onFadeChange={setFades}
+      onFadeChange={(fadeInMs, fadeOutMs) => setFades("in", fadeInMs, fadeOutMs)}
       onSeek={seekTo}
       onMarker={moveMarker}
       onCommit={onChange}
@@ -352,83 +369,66 @@
       {track.playing ? "⏸" : "▶"}
     </button>
 
-    <label>
-      Gain {track.gain_db.toFixed(1)} dB
-      <input
-        type="range"
-        min="-60"
-        max="12"
-        step="0.5"
+    <div class="number">
+      <span>Gain</span>
+      <NumberSlider
+        label="Gain"
+        hint="this lane's level"
         value={shownGain}
+        min={-60}
+        max={12}
+        step={0.5}
+        unit="dB"
         disabled={!track.loaded}
-        oninput={(event) => {
-          const value = Number(event.currentTarget.value);
+        onInput={(value) => {
           gainEcho = value;
           void api.setTrackGain(track.slot, value).catch((err) => onError(String(err)));
         }}
-        onchange={() => (gainEcho = null)}
+        onCommit={() => (gainEcho = null)}
       />
-    </label>
+    </div>
 
-    <label>
-      Fade in {(shownFadeIn / 1000).toFixed(1)}s
-      <input
-        type="range"
-        min="0"
-        max={Math.round(maxFadeMs(durationMs, shownFadeOut))}
-        step="100"
-        value={shownFadeIn}
+    <div class="number">
+      <span>Fade in</span>
+      <NumberSlider
+        label="Fade in"
+        hint="how long the clip takes to come up; it can never reach the fade-out"
+        value={shownFadeIn / 1000}
+        min={0}
+        max={maxFadeMs(durationMs, shownFadeOut) / 1000}
+        step={0.1}
+        unit="s"
         disabled={!track.loaded}
-        oninput={(event) => setFades(Number(event.currentTarget.value), shownFadeOut)}
+        onInput={(value) => setFades("in", value * 1000, shownFadeOut)}
       />
-    </label>
+    </div>
 
-    <label>
-      Fade out {(shownFadeOut / 1000).toFixed(1)}s
-      <input
-        type="range"
-        min="0"
-        max={Math.round(maxFadeMs(durationMs, shownFadeIn))}
-        step="100"
-        value={shownFadeOut}
+    <div class="number">
+      <span>Fade out</span>
+      <NumberSlider
+        label="Fade out"
+        hint="how long the clip takes to go; it gives way to the fade-in"
+        value={shownFadeOut / 1000}
+        min={0}
+        max={maxFadeMs(durationMs, shownFadeIn) / 1000}
+        step={0.1}
+        unit="s"
         disabled={!track.loaded}
-        oninput={(event) => setFades(shownFadeIn, Number(event.currentTarget.value))}
+        onInput={(value) => setFades("out", shownFadeIn, value * 1000)}
       />
-    </label>
+    </div>
 
-    <label>
-      Curve
-      <select
-        value={track.curve}
+    <!-- Deliberately not a `<label>`: a label forwards a click on its non-interactive children to
+         its first labelable control, and inside the picker that is the decibel button. -->
+    <div class="curve">
+      <span>Curve</span>
+      <CurvePicker
+        curve={track.curve}
+        amount={track.curve_amount}
         disabled={!track.loaded}
-        onchange={(event) =>
-          run(() => api.setTrackCurve(track.slot, event.currentTarget.value as FadeCurve))}
-      >
-        {#each FADE_CURVES as curve (curve)}
-          <option value={curve}>{curveLabel[curve]}</option>
-        {/each}
-      </select>
-    </label>
-
-    {#if track.curve === "Custom"}
-      <label class="shape">
-        shape {(track.curve_amount * 100).toFixed(0)}
-        <input
-          type="range"
-          min="0"
-          max="1"
-          step="0.05"
-          value={shownCurve}
-          disabled={!track.loaded}
-          oninput={(event) => {
-            const value = Number(event.currentTarget.value);
-            curveEcho = value;
-            void api.setTrackCurveAmount(track.slot, value).catch((err) => onError(String(err)));
-          }}
-          onchange={() => (curveEcho = null)}
-        />
-      </label>
-    {/if}
+        onChange={setCurve}
+      />
+    </div>
 
     <button
       class:on={track.loop_enabled}
@@ -779,25 +779,13 @@
     font-size: 0.75rem;
   }
 
-  label {
+  label,
+  .number,
+  .curve {
     display: flex;
     align-items: center;
     gap: 0.35rem;
     color: var(--text-muted);
-  }
-
-  input[type="range"] {
-    width: 96px;
-    accent-color: var(--accent);
-  }
-
-  select {
-    padding: 0.15rem 0.3rem;
-    color: var(--text);
-    background: var(--border);
-    border: 1px solid var(--border-strong);
-    border-radius: 6px;
-    font-size: 0.75rem;
   }
 
   button {

@@ -88,6 +88,7 @@ thing needs it, not for the first.
 | **Diagnostics panel** | Version, glibc floor, device, stream errors, the listener sentence and the resolved `AMBIENTWEAVER_*` values in one place with a copy button. All of it is already printed to stderr, which testers cannot read | 0.5 d |
 | **CI on pull requests** | A clippy error sat unnoticed in a 2.6k-line PR. The gate already exists in `release.yml`; a `pr.yml` running the same list costs nothing per change | 1 h |
 | **A screenshot or GIF in the README** | The single largest factor in whether a GitHub visitor installs. Needs the owner, not the code | 0.5 d, yours |
+| **A `silence` node** | `wait` stops a track on schedule; muting one has only the lane button. A section-shaped mute (`silence for 30 s`) is the third member of the transport family and rides the same path `muffle` already uses | 0.5 d |
 
 ## Nodes not built yet
 
