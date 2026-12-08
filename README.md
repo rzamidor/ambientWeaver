@@ -54,9 +54,9 @@ Take the build for your platform from the release assets — Linux gets an AppIm
 yourself ([`docs/BUILDING.md`](docs/BUILDING.md)).
 
 ```sh
-chmod +x ambientWeaver_0.9.0_amd64.AppImage && ./ambientWeaver_0.9.0_amd64.AppImage
-sudo apt install ./ambientWeaver_0.9.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./ambientWeaver-0.9.0-1.x86_64.rpm  # Fedora
+chmod +x ambientWeaver_0.9.1_amd64.AppImage && ./ambientWeaver_0.9.1_amd64.AppImage
+sudo apt install ./ambientWeaver_0.9.1_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./ambientWeaver-0.9.1-1.x86_64.rpm  # Fedora
 ```
 
 Needs an audio output (PipeWire, PulseAudio or ALSA). The window shows its version in the header —

@@ -53,7 +53,7 @@ changing it.
 **Linux**
 
 ```sh
-AMBIENTWEAVER_BUFFER_FRAMES=1024 ./ambientWeaver_0.9.0_amd64.AppImage  # AppImage, from its folder
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ./ambientWeaver_0.9.1_amd64.AppImage  # AppImage, from its folder
 AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver                         # .deb / .rpm install
 AMBIENTWEAVER_BUFFER_FRAMES=1024 ./start.sh                            # from source
 ```
@@ -81,8 +81,9 @@ set AMBIENTWEAVER_BUFFER_FRAMES=1024 && ambientweaver.exe      :: cmd
 To keep it, run `setx AMBIENTWEAVER_BUFFER_FRAMES 1024` once and sign out and back in, so the
 Start-menu shortcut and a double-click both use it.
 
-**Check it worked.** The line under the header in the window must end `(1024 frames)`; started from a
-terminal it also prints `… audio engine ready after 22 ms (48000 Hz, 2 ch, 1024 frames)`. Still 512
+**Check it worked.** The line under the header in the window ends with the block size —
+`(512 frames)` on Linux, `(1024 frames)` on Windows, or whatever you asked for; started from a terminal
+it also prints `… audio engine ready after 22 ms (48000 Hz, 2 ch, 1024 frames)`. Seeing the old number
 means the app was not fully closed first.
 
 **If that is not enough**, put the device at **48 000 Hz** (on Windows both sides of the cable), turn
