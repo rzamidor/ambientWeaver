@@ -41,18 +41,60 @@ the default sink there once and this picker is in charge again.
 
 ### If it crackles
 
-Crackle and dropouts are a buffer problem, not a loudness one — a level that is too hot sounds
-squashed or dull (the master stage bends peaks over 0.8), never choppy. `audio_status` lists the
-sample rate, the channels and the block size in frames (`512 frames` by default). A virtual cable
-(VB-Cable, VoiceMeeter), a Bluetooth sink or a busy Windows audio service may need a longer block:
+Crackle, clicks and dropouts are a **buffer** problem, not a loudness one — a hot level sounds squashed
+or dull (the master stage bends peaks over 0.8), and a clip that does not fit is refused with a message
+rather than degraded.
+
+The app asks the device for a block of audio — **512 frames (~11 ms) on Linux, 1024 (~21 ms) on
+Windows**, where the sound path goes through WASAPI's own 10 ms period and usually a virtual cable on
+top. If it still crackles, try **2048**. The value is read at startup, so quit the app fully before
+changing it.
+
+**Linux**
 
 ```sh
-AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ./ambientWeaver_0.9.0_amd64.AppImage  # AppImage, from its folder
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver                         # .deb / .rpm install
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ./start.sh                            # from source
 ```
 
-Bigger trades latency for stability — 1024 frames is ~21 ms at 48 kHz, which a stream does not
-notice. Memory is never the cause: the engine refuses a clip over its budget instead of degrading,
-so a mix that plays at all is a mix that fits.
+For the applications-menu entry, copy it into your own folder and add the setting once — deleting the
+copy undoes it:
+
+```sh
+mkdir -p ~/.local/share/applications
+cp /usr/share/applications/ambientWeaver.desktop ~/.local/share/applications/
+sed -i 's|^Exec=ambientweaver|Exec=env AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver|' \
+  ~/.local/share/applications/ambientWeaver.desktop
+```
+
+**Windows** — in the folder holding the app:
+
+```powershell
+$env:AMBIENTWEAVER_BUFFER_FRAMES = 1024; .\ambientweaver.exe   # PowerShell
+```
+
+```bat
+set AMBIENTWEAVER_BUFFER_FRAMES=1024 && ambientweaver.exe      :: cmd
+```
+
+To keep it, run `setx AMBIENTWEAVER_BUFFER_FRAMES 1024` once and sign out and back in, so the
+Start-menu shortcut and a double-click both use it.
+
+**Check it worked.** The line under the header in the window must end `(1024 frames)`; started from a
+terminal it also prints `… audio engine ready after 22 ms (48000 Hz, 2 ch, 1024 frames)`. Still 512
+means the app was not fully closed first.
+
+**If that is not enough**, put the device at **48 000 Hz** (on Windows both sides of the cable), turn
+off *Audio enhancements* on it, and set Windows **Sound → Communications → Do nothing**. Anything from
+64 to 8192 is accepted and clamped, so a typo cannot hurt.
+
+**Why not always the bigger block?** A block is a delay between the app and the device, and it adds up
+with everything else in the chain (the cable's own buffer, Discord's jitter buffer). For ambience that
+cost is inaudible — but if you expose the mix as a **microphone** with your own voice mixed in, that
+voice is being monitored, and there every millisecond is felt twice: once on the way in, once on the
+way out. So the app asks for the smallest block its platform can live with, and the setting exists for
+the machines where that is not enough.
 
 ## Lanes
 
@@ -288,9 +330,35 @@ widget.
 
 Audio is decoded fully into memory, which is what keeps the real-time callback free of file I/O.
 
-- A single clip that would decode to more than **2 GB** (about an hour of 48 kHz stereo) is refused
-  before it is decoded, from the size its container declares.
+- A single clip that would decode to more than **2 GB** is refused before it is decoded, from the size
+  its container declares. The message says so in the same terms: *"clip decodes to more than the 2048
+  MB a session may hold (about 93 minutes of 48 kHz stereo); pick a shorter one."*
 - The whole session is held to the same **2 GB** of decoded audio; a load that would cross it is
   refused with the numbers, and clearing a lane frees its share.
 - A clip whose format declares nothing is refused as soon as decoding crosses the budget, so a
   malformed header cannot make the app eat all the memory first.
+
+**Why 2 GB, and why that is not "2 GB of files".** A clip is decoded once, in full, into plain
+samples that sit in memory for as long as the lane holds it — that is what lets a seek, a loop, a
+handover or a lane drag happen instantly, and why the audio thread never waits for a disk. The cost is
+per *second of audio*, never per byte of file:
+
+| Clip | On disk | In memory |
+|---|---|---|
+| 1 minute, 48 kHz stereo | 1 MB (mp3) – 11 MB (wav) | **22 MB** |
+| 10 minutes, 48 kHz stereo | 14 MB (mp3) – 115 MB (wav) | **220 MB** |
+| 1 hour, 48 kHz stereo | 55 MB (mp3) – 690 MB (wav) | **1.3 GB** |
+| ~93 minutes, 48 kHz stereo | — | **2 GB (the cap)** |
+
+So the budget is about **ninety minutes of stereo audio across the whole session**, however it is
+divided: one long bed, or eight ten-minute clips (1.8 GB), or sixteen clips of five minutes each. A
+lane playing a **playlist** also keeps its next clip decoded ahead of time, so that one counts against
+the budget as well.
+2 GB is the size that fits a long session with room to spare on a normal machine — a laptop that also
+runs a browser, Discord and the game — without ever risking the app being killed for taking all the
+memory. Typical ambience beds are minutes long, so a full 16-lane mix normally needs a few hundred
+megabytes at most.
+
+If you do hit the cap, a smaller **file** will not help: trim the clip, shorten it in an audio editor,
+or use fewer lanes. Compressing it harder (mp3 instead of wav) makes the file smaller and the memory
+exactly the same.

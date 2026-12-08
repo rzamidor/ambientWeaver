@@ -18,12 +18,29 @@ use ambientweaver_audio::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-/// 512 frames ≈ 10 ms at 48 kHz, inside the plan's 256–512 frame target.
+/// 512 frames ≈ 11 ms at 48 kHz, inside the plan's 256–512 frame target.
 const BUFFER_FRAMES: u32 = 512;
+/// Windows gets one size more, on purpose.
+///
+/// Its sound path is WASAPI shared mode, which has a ~10 ms period of its own, and the streaming
+/// setup people actually use there is a virtual cable (VB-Cable, VoiceMeeter) that adds its buffering
+/// on top. 512 frames is the size that drops out on those; 1024 is the smallest block that did not,
+/// and the extra ~11 ms is inaudible for ambience. Linux (PipeWire/ALSA) runs 512 happily, and its
+/// mix can end up in a monitored voice path where every millisecond of our own latency is felt.
+const WINDOWS_BUFFER_FRAMES: u32 = 1024;
 /// Env override for that block size. A virtual cable, a Bluetooth headset or a busy Windows audio
 /// service can need a longer block than the device reports as its default; without this the only
 /// cure for crackle was a rebuild.
 const BUFFER_FRAMES_ENV: &str = "AMBIENTWEAVER_BUFFER_FRAMES";
+
+/// The block size to ask for when the environment says nothing.
+fn default_buffer_frames() -> u32 {
+    if cfg!(target_os = "windows") {
+        WINDOWS_BUFFER_FRAMES
+    } else {
+        BUFFER_FRAMES
+    }
+}
 
 /// The block size to open with: the default, unless the environment asks for another within
 /// reason. Out of range is clamped rather than refused — a bigger block only costs latency, and a
@@ -41,13 +58,14 @@ fn buffer_frames() -> u32 {
                 clamped
             }
             Err(_) => {
+                let fallback = default_buffer_frames();
                 eprintln!(
-                    "ambientWeaver: {BUFFER_FRAMES_ENV}={text:?} is not a number, using {BUFFER_FRAMES}"
+                    "ambientWeaver: {BUFFER_FRAMES_ENV}={text:?} is not a number, using {fallback}"
                 );
-                BUFFER_FRAMES
+                fallback
             }
         },
-        Err(_) => BUFFER_FRAMES,
+        Err(_) => default_buffer_frames(),
     }
 }
 /// Event the window listens to for device changes, so the picker updates without polling.
@@ -877,9 +895,23 @@ fn load_preset(state: State<'_, SharedState>, path: String) -> Result<Vec<String
 pub fn run() {
     let started = std::time::Instant::now();
     let state: SharedState = Arc::new(AppState::open());
+    // The block size belongs in the line: a bug report about crackle starts with "what did it
+    // actually ask the device for", and the window only shows it once the webview is up.
     eprintln!(
-        "ambientWeaver: audio engine ready after {} ms",
-        started.elapsed().as_millis()
+        "ambientWeaver: audio engine ready after {} ms ({})",
+        started.elapsed().as_millis(),
+        state
+            .status()
+            .device
+            .map(|device| format!(
+                "{} Hz, {} ch, {} frames",
+                device.sample_rate,
+                device.channels,
+                device
+                    .buffer_frames
+                    .map_or_else(|| "device default".to_owned(), |frames| frames.to_string())
+            ))
+            .unwrap_or_else(|| "no output device".to_owned())
     );
 
     mcp::spawn(Arc::clone(&state));
@@ -954,8 +986,21 @@ pub fn run() {
 #[cfg(test)]
 #[cfg(test)]
 mod tests {
-    use super::AppState;
+    use super::{AppState, BUFFER_FRAMES, WINDOWS_BUFFER_FRAMES, default_buffer_frames};
     use ambientweaver_audio::list_output_devices;
+
+    #[test]
+    fn each_platform_gets_the_block_size_it_can_live_with() {
+        // Windows pays for its shared-mode period and its virtual cables with one size more; a
+        // machine that can do 512 keeps the smaller block, because every millisecond here is
+        // latency in a monitored voice path.
+        if cfg!(target_os = "windows") {
+            assert_eq!(default_buffer_frames(), WINDOWS_BUFFER_FRAMES);
+        } else {
+            assert_eq!(default_buffer_frames(), BUFFER_FRAMES);
+        }
+        assert!(default_buffer_frames() >= 64 && default_buffer_frames() <= 8192);
+    }
 
     /// The whole output policy on real streams: pin, unplug, replug, reset.
     ///

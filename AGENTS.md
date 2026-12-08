@@ -336,9 +336,11 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   stale one would keep a microphone open that the user believes they left. Nothing is persisted —
   the modules die with the sound server, so the switches and the picker are session state. The voice
   has no fader: `module-loopback` has its own volume and the window does not touch it yet.
-- `AMBIENTWEAVER_BUFFER_FRAMES` sets the output block size (default 512, clamped 64…8192). It is
-  the first thing to try when a virtual cable or a Bluetooth sink crackles: a longer block trades
-  latency for headroom, and `audio_status` reports what was asked for.
+- `AMBIENTWEAVER_BUFFER_FRAMES` sets the output block size, clamped 64…8192; `default_buffer_frames()`
+  is **512 on Linux/macOS and 1024 on Windows** — WASAPI shared mode has a ~10 ms period of its own and
+  usually a virtual cable on top, while on Linux the mix can run into a monitored voice path where our
+  own latency is felt. It is the first thing to try when a virtual cable or a Bluetooth sink crackles,
+  and `audio_status` reports what was asked for.
 - Env: `AMBIENTWEAVER_MCP=0` disables the listener, `AMBIENTWEAVER_MCP_SOCKET` moves the socket (its
   directory must be private to the user or the app refuses to listen), `AMBIENTWEAVER_MCP_TCP` sets
   the address where there is no Unix socket, `AMBIENTWEAVER_MCP_ROOTS` widens the roots.
@@ -352,9 +354,9 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   configuration mistake the app can name, and the log line is what the app's owner can read. The sniff
   (`looks_like_http`) is narrow on purpose — a method word followed by a space, so `{"GET": 1}` and
   `GETTING somewhere` still reach the handler.
-- `run()` prints startup markers (`audio engine ready`, `window ready`, `webview Started/Finished`
-  with the page URL), so a launch that stalls or loads the wrong URL is attributable without a
-  debugger. `AppState` keeps one sentence about the listener and reports it in `audio_status`; the
+- `run()` prints startup markers (`audio engine ready` **with the sample rate, channel count and the
+  block size it asked for**, `window ready`, `webview Started/Finished` with the page URL), so a
+  launch that stalls, loads the wrong URL or crackles is attributable without a debugger. `AppState` keeps one sentence about the listener and reports it in `audio_status`; the
   window shows it beside the device, and the state resource carries `stream_errors`.
 
 ## Frontend rules
