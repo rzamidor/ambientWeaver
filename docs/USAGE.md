@@ -53,7 +53,7 @@ changing it.
 **Linux**
 
 ```sh
-AMBIENTWEAVER_BUFFER_FRAMES=1024 ./ambientWeaver_0.9.1_amd64.AppImage  # AppImage, from its folder
+AMBIENTWEAVER_BUFFER_FRAMES=1024 ./ambientWeaver_0.10.0_amd64.AppImage  # AppImage, from its folder
 AMBIENTWEAVER_BUFFER_FRAMES=1024 ambientweaver                         # .deb / .rpm install
 AMBIENTWEAVER_BUFFER_FRAMES=1024 ./start.sh                            # from source
 ```
@@ -160,6 +160,7 @@ and a playhead.
   it sideways to change it, hold **shift** while dragging for a tenth of the movement, or
   **double-click** it to type an exact value. The bar behind the number is the slider. Dragging back
   to where you pressed returns the number you started from, so a wrong nudge costs nothing.
+- **Load a file** — drop it on a lane, double-click an empty lane, or use `📂 Load ▾`.
 - **Restart** — rewinds the lane and fades it back in from silence.
 
 ## Publishing the mix: as an output, or as a microphone
@@ -311,6 +312,40 @@ preset written before these fields existed carries, so nothing saved earlier cha
 
 Every duration, depth and level on a node row is a **box slider**: drag sideways, hold `shift` for a
 tenth of the movement, double-click to type. Nothing in the ladder needs the old up/down steppers.
+
+## Diagnostics
+
+`diagnostics` beside the version in the header opens a small panel with everything a bug report
+needs, and a `copy` button that puts it on the clipboard:
+
+```
+ambientWeaver 0.10.0 (linux/x86_64, glibc 2.39)
+device      Ryzen HD Audio · 48000 Hz · 2 ch · 512 frames
+errors      0 stream errors
+mcp         listening on /run/user/1000/ambientweaver-mcp-1000.sock
+env         AMBIENTWEAVER_MCP=(unset)
+env         AMBIENTWEAVER_BUFFER_FRAMES=(unset)
+path        config=/home/you/.config/dev.ambientweaver.app/settings.json
+path        socket=/run/user/1000/ambientweaver-mcp-1000.sock
+```
+
+Only what is *set* is worth reading: `(unset)` means the app used its default. The same lines appear
+in the terminal the app was started from, but a tester usually cannot see that window — which is what
+this panel is for.
+
+## Update check
+
+When the window opens, ambientWeaver asks GitHub **once** whether a newer release exists. If one does,
+a red **update available!** appears beside the version in the header; clicking it opens that release's
+page in your browser. Nothing is downloaded and nothing is installed — the app only tells you.
+
+- It sends one request to the public releases API and nothing else: no identifiers, no version, no
+  usage data, and no request at all after the first for that launch.
+- If the answer does not come — offline, a proxy, GitHub down, or the rate limit — the badge simply
+  does not appear. There is no dialog and nothing is retried.
+- Pre-releases are not announced to a stable build, and a build made from source that is already
+  ahead of the last release stays quiet.
+- It never delays startup: the window is usable while the answer is still on its way.
 
 ## Presets
 

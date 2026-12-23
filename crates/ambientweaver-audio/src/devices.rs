@@ -217,7 +217,11 @@ impl DeviceMonitor {
                 let mut watching = watch::spawn(graph_tx.clone());
                 let mut graph: Option<Graph> = None;
                 let mut last: Option<OutputDevices> = None;
-                let mut retry_at: Option<Instant> = None;
+                // A watcher that never attached (PipeWire still coming up at login) gets retried on
+                // the same schedule as one that later went away — otherwise the first failure means
+                // polling at 2 s for the rest of the process.
+                let mut retry_at: Option<Instant> =
+                    (!watching).then(|| Instant::now() + WATCHER_RETRY);
 
                 // The watcher's first picture of the graph (sinks and default) arrives as a burst
                 // right after it connects; wait for it so the first report is already complete.

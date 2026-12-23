@@ -202,14 +202,16 @@
    * Where the clip fades are *heard*.
    *
    * The engine measures them from where the lane starts playing and towards where it stops, so the
-   * picture follows the same two points: a lane whose ladder opens with `start at 1:00` fades in at
-   * 1:00, and one with `pause at 3:00` has finished fading out by 3:00. Without a node they are the
-   * clip's own ends, which is every lane that has neither. Transport nodes are drawn on this same
-   * "when it happens" axis — that is what their bands already were.
+   * picture follows the same two points: a lane whose ladder starts it at 1:00 fades in at 1:00, and
+   * one with `pause at 3:00` has finished fading out by 3:00. Without a node they are the clip's own
+   * ends, which is every lane that has neither. Transport nodes are drawn on this same "when it
+   * happens" axis — that is what their bands already were.
+   *
+   * The start point comes from the resolved `start_at_ms`, not from the ladder's first row: a start
+   * node below a `wait` still starts the lane at its own time, so reading row 0 drew the ramp (and
+   * hit-tested its handle) where the sound does not fade in.
    */
-  const entryMs = $derived(
-    track.markers[0]?.kind === "Start" ? Math.min(track.start_at_ms, durationMs) : 0,
-  );
+  const entryMs = $derived(track.start_at_ms > 0 ? Math.min(track.start_at_ms, durationMs) : 0);
   const stopMs = $derived(
     track.pause_at_ms > 0 ? Math.min(track.pause_at_ms, durationMs) : durationMs,
   );
@@ -687,7 +689,19 @@
       hovered = null;
       return;
     }
-    hovered = pickHandle(pointerFraction(event) * width, width, shownIn, shownOut, durationMs);
+    // The same arguments `grab` passes: a lane with a `start at` or `pause at` node draws its
+    // handles where it is heard, so the hover must measure there too or the cursor never lands on
+    // the handle it is over.
+    hovered = pickHandle(
+      pointerFraction(event) * width,
+      width,
+      shownIn,
+      shownOut,
+      durationMs,
+      14,
+      entryMs,
+      stopMs,
+    );
   }
 
   const summary = $derived(

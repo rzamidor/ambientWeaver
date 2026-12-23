@@ -17,6 +17,7 @@
   import { fileName } from "$lib/playlist";
   import {
     OUTPUT_EVENT,
+    UPDATE_EVENT,
     SYSTEM_DEFAULT,
     outputOptions,
     outputWarning,
@@ -27,6 +28,8 @@
     AUDIO_EXTENSIONS,
     MAX_TRANSITION_SECONDS,
     type AudioStatus,
+    type Diagnostics,
+    type UpdateInfo,
     type MixerView,
     type OutputStatus,
   } from "$lib/types";
@@ -89,6 +92,7 @@
     // away before the listener is registered, drop it instead of leaking it.
     let disposed = false;
     let stopOutputs: (() => void) | undefined;
+    let stopUpdates: (() => void) | undefined;
     void (async () => {
       const unlisten = await listen<OutputStatus>(OUTPUT_EVENT, (event) => {
         outputs = event.payload;
@@ -100,6 +104,16 @@
         return;
       }
       stopOutputs = unlisten;
+      // The update check finishes after the window is up, so the badge arrives by event. A failure
+      // is silence: there is nothing to tell anyone when the answer is "no news".
+      const stopUpdate = await listen<UpdateInfo>(UPDATE_EVENT, (event) => {
+        if (status) status = { ...status, update: event.payload };
+      });
+      if (disposed) {
+        stopUpdate();
+        return;
+      }
+      stopUpdates = stopUpdate;
       await loadOutputs();
     })();
 
@@ -140,6 +154,7 @@
       disposed = true;
       stopDrag?.();
       stopOutputs?.();
+      stopUpdates?.();
       // A lane can be cleared from under a drag; leftover listeners would keep writing to it.
       stopLaneMove();
     };
@@ -338,6 +353,39 @@
     }
   }
 
+  /** The diagnostics snapshot, read the first time the panel is opened. */
+  let diagnostics = $state<Diagnostics | null>(null);
+  let copied = $state(false);
+
+  async function onDiagnostics(open: boolean): Promise<void> {
+    if (!open) return;
+    try {
+      // No `error = ""` here: the error line is the only report of a failed device open or a
+      // rejected command, and opening diagnostics to report one must not wipe it.
+      diagnostics = await api.diagnostics();
+    } catch (err) {
+      error = String(err);
+    }
+  }
+
+  /**
+   * Put the report on the clipboard, with a fallback for a webview that refuses the async API.
+   *
+   * The panel also shows the text as selectable `<pre>`, so a refused clipboard still leaves a way
+   * out — which is why a failure here says so instead of silently doing nothing.
+   */
+  async function copyDiagnostics(): Promise<void> {
+    const text = diagnostics?.text ?? "";
+    if (text === "") return;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+      window.setTimeout(() => (copied = false), 1500);
+    } catch {
+      notice = "the clipboard is not available here — select the text and copy it by hand";
+    }
+  }
+
   /** Pick which microphone is played into the virtual device ("" = the mix alone). */
   async function chooseVoice(name: string): Promise<void> {
     try {
@@ -480,7 +528,34 @@
 <main>
   <header>
     <div>
-      <h1>ambientWeaver{#if status}<span class="version">v{status.version}</span>{/if}</h1>
+      <h1>
+        ambientWeaver{#if status}<span class="version">v{status.version}</span>{/if}
+        {#if status?.update}
+          <button
+            class="stale"
+            title="ambientWeaver {status.update.version} is out — click to open its release page"
+            onclick={() => void api.openRelease(status!.update!.url).catch((err) => (error = String(err)))}
+          >
+            update available!
+          </button>
+        {/if}
+        <details class="diagnostics" ontoggle={(event) => void onDiagnostics(event.currentTarget.open)}>
+          <summary title="what a bug report needs: build, device, settings, paths">diagnostics</summary>
+          {#if diagnostics}
+            <pre>{diagnostics.text}</pre>
+            <div class="diagnostics-actions">
+              <button onclick={copyDiagnostics} title="copy all of it for a bug report">
+                {copied ? "copied" : "copy"}
+              </button>
+              <span class="hint">
+                paste this into a bug report — it names the build, the device and the settings
+              </span>
+            </div>
+          {:else}
+            <p class="hint">reading…</p>
+          {/if}
+        </details>
+      </h1>
       <p class="device">
         {#if status?.running && status.device}
           {status.device.name} · {status.device.sample_rate} Hz ·
@@ -712,6 +787,9 @@
   }
 
   h1 {
+    /* The diagnostics panel hangs off this box; with no positioned ancestor it landed a screen
+       down, so the header had no way to open it. */
+    position: relative;
     margin: 0;
     font-size: 1.15rem;
     letter-spacing: 0.08em;
@@ -725,6 +803,71 @@
   }
 
   /* Quiet enough to ignore, present enough that a beta report can name the build. */
+  .diagnostics > summary {
+    margin-left: 0.6rem;
+    color: var(--text-faint);
+    font-size: 0.7rem;
+    font-variant: normal;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .diagnostics {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    z-index: 20;
+    margin-top: 0.25rem;
+    /* The heading is uppercased and spaced; the report under it is a list of paths, which is not. */
+    text-transform: none;
+    letter-spacing: normal;
+  }
+
+  .diagnostics[open] > summary {
+    color: var(--accent);
+  }
+
+  .diagnostics pre {
+    max-width: min(90vw, 60rem);
+    margin: 0.4rem 0 0;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--panel-sunk);
+    color: var(--text);
+    font-size: 0.72rem;
+    line-height: 1.5;
+    overflow-x: auto;
+    user-select: text;
+  }
+
+  .diagnostics-actions {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    margin-top: 0.35rem;
+  }
+
+  .stale {
+    margin-left: 0.5rem;
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--danger);
+    font: inherit;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .stale:hover {
+    text-decoration: underline;
+  }
+
   .version {
     margin-left: 0.5rem;
     color: var(--text-faint);

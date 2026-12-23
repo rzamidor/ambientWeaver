@@ -2,10 +2,12 @@
 //! returns a snapshot. The audio engine stays the single source of truth — the frontend holds
 //! no authoritative mixer state.
 
+mod diagnostics;
 mod expose;
 mod mcp;
 mod output;
 mod playlist;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -70,6 +72,9 @@ fn buffer_frames() -> u32 {
 }
 /// Event the window listens to for device changes, so the picker updates without polling.
 const OUTPUT_EVENT: &str = "output-changed";
+/// Event the window listens to when the update check comes back with good news. The check usually
+/// finishes after the window has already drawn, so the badge arrives by event rather than by poll.
+const UPDATE_EVENT: &str = "update-available";
 
 /// Shared with the Tauri command handlers and the MCP listener thread.
 type SharedState = Arc<AppState>;
@@ -85,6 +90,9 @@ struct AppState {
     /// The two expose switches. Locked *before* `output` when both are needed, never the other way
     /// round, so a switch and a device change cannot deadlock.
     expose: Mutex<Expose>,
+    /// The newer release, once the startup check has found one. `None` covers "still checking",
+    /// "up to date" and "the check failed" — the window has nothing useful to do with the difference.
+    update: Mutex<Option<update::UpdateInfo>>,
     /// The running app, once the window exists, so device changes can be pushed to it.
     app: OnceLock<AppHandle>,
     /// Reports device changes for the life of the app.
@@ -137,6 +145,7 @@ impl AppState {
                 ..Outputs::default()
             }),
             expose: Mutex::new(Expose::new()),
+            update: Mutex::new(None),
             mcp: Mutex::new("not started".to_owned()),
             app: OnceLock::new(),
             monitor: OnceLock::new(),
@@ -469,6 +478,7 @@ impl AppState {
                     .map(|engine| engine.device_info().clone()),
                 mcp: self.mcp(),
                 expose: self.expose_status(),
+                update: self.update(),
             },
             Err(_) => AudioStatus {
                 version: env!("CARGO_PKG_VERSION"),
@@ -477,8 +487,87 @@ impl AppState {
                 device: None,
                 mcp: self.mcp(),
                 expose: self.expose_status(),
+                update: self.update(),
             },
         }
+    }
+
+    /// The bug-report snapshot: what the window's diagnostics panel shows and copies.
+    fn diagnostics(&self) -> diagnostics::Diagnostics {
+        let status = self.status();
+        let device = status.device.clone();
+        let env = [
+            "AMBIENTWEAVER_MCP",
+            "AMBIENTWEAVER_MCP_SOCKET",
+            "AMBIENTWEAVER_MCP_TCP",
+            "AMBIENTWEAVER_MCP_ROOTS",
+            "AMBIENTWEAVER_BUFFER_FRAMES",
+            "AMBIENTWEAVER_CONFIG_DIR",
+        ]
+        .into_iter()
+        .map(|name| diagnostics::Setting::of(name, std::env::var(name).ok()))
+        .collect();
+        let paths = vec![
+            diagnostics::Setting::of(
+                "config",
+                output::settings_path().map(|path| path.display().to_string()),
+            ),
+            diagnostics::Setting::of(
+                "socket",
+                ambientweaver_mcp::default_socket_path()
+                    .map(|path| path.display().to_string())
+                    .or_else(|| std::env::var("AMBIENTWEAVER_MCP_TCP").ok()),
+            ),
+        ];
+        diagnostics::Diagnostics {
+            version: env!("CARGO_PKG_VERSION"),
+            text: String::new(),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            glibc: diagnostics::glibc_version(),
+            device: device.as_ref().map(|info| info.name.clone()),
+            sample_rate: device.as_ref().map(|info| info.sample_rate),
+            channels: device.as_ref().map(|info| info.channels),
+            buffer_frames: device
+                .as_ref()
+                .and_then(|info| info.buffer_frames.map(|frames| format!("{frames} frames"))),
+            stream_errors: self
+                .audio
+                .lock()
+                .ok()
+                .and_then(|audio| audio.engine.as_ref().map(|engine| engine.stream_errors()))
+                .unwrap_or(0) as u64,
+            mcp: status.mcp,
+            env,
+            paths,
+        }
+        .into_report()
+    }
+
+    /// The newer release found at startup, if any. Never blocks: the answer is already there.
+    fn update(&self) -> Option<update::UpdateInfo> {
+        self.update.lock().ok().and_then(|found| found.clone())
+    }
+
+    /// Run the update check once, on its own thread, and tell the window when it finds something.
+    ///
+    /// Spawned rather than awaited: startup must never wait on a network, and the answer is a badge
+    /// that can appear a moment later. Failure is silence — `update::check` already says so.
+    fn spawn_update_check(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        std::thread::spawn(move || {
+            let Some(found) = update::check(env!("CARGO_PKG_VERSION")) else {
+                return;
+            };
+            if let Ok(mut slot) = state.update.lock() {
+                *slot = Some(found.clone());
+            }
+            // The window may not exist yet; if it does not, it reads the answer with its first
+            // `audio_status` instead.
+            if let Some(app) = state.app.get() {
+                let _ = app.emit(UPDATE_EVENT, found);
+            }
+        });
     }
 }
 
@@ -493,6 +582,8 @@ struct AudioStatus {
     mcp: String,
     /// The two expose switches: whether this system can publish devices, and which are on.
     expose: expose::ExposeStatus,
+    /// A newer release than this build, when the startup check found one.
+    update: Option<update::UpdateInfo>,
 }
 
 fn with_engine<T>(
@@ -512,8 +603,12 @@ fn check_slot(slot: usize) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-fn audio_status(state: State<'_, SharedState>) -> Result<AudioStatus, String> {
+/// The header's snapshot: build, device, MCP sentence, expose switches, update badge.
+///
+/// Off the main thread: the expose switches are read from `pactl`, so a sound server that is slow
+/// to answer must not freeze the window while the header refreshes.
+#[tauri::command(async)]
+async fn audio_status(state: State<'_, SharedState>) -> Result<AudioStatus, String> {
     Ok(state.status())
 }
 
@@ -523,6 +618,47 @@ fn audio_status(state: State<'_, SharedState>) -> Result<AudioStatus, String> {
 #[tauri::command(async)]
 fn reopen_audio(state: State<'_, SharedState>) -> Result<(), String> {
     state.reconcile(true).map(|_| ())
+}
+
+/// Everything a bug report needs, as one report: build, device, error count, MCP sentence, the
+/// `AMBIENTWEAVER_*` settings that are set, and the paths the app resolved.
+///
+/// Off the main thread: no device is opened, but the expose sentence in the report comes from
+/// `pactl`, and a sound server slow to answer must not freeze the window.
+#[tauri::command(async)]
+async fn diagnostics(state: State<'_, SharedState>) -> Result<diagnostics::Diagnostics, String> {
+    // `Result` because an async command cannot take a reference without one; it has no failure of
+    // its own to report.
+    Ok(state.diagnostics())
+}
+
+/// Open the release page in the system browser.
+///
+/// The URL came from the network, so it is checked again here rather than trusted: it must be a
+/// release page of this project, which rules out `file://`, a `--flag` dressed up as a path, and
+/// somebody else's site. Nothing else about the badge needs a browser.
+#[tauri::command(async)]
+fn open_release(url: String) -> Result<(), String> {
+    const PREFIX: &str = "https://github.com/rzamidor/ambientWeaver/releases/";
+    if !url.starts_with(PREFIX) {
+        return Err(format!(
+            "refusing to open {url:?}: not a release page of this project"
+        ));
+    }
+    // Each platform's own "open this with the default handler", with the URL as one argument so no
+    // shell ever sees it.
+    let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "windows") {
+        ("rundll32.exe", vec!["url.dll,FileProtocolHandler", &url])
+    } else if cfg!(target_os = "macos") {
+        ("open", vec![&url])
+    } else {
+        ("xdg-open", vec![&url])
+    };
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("cannot open a browser: {err}"))
 }
 
 /// Turn the virtual output device or the virtual microphone on or off.
@@ -916,6 +1052,8 @@ pub fn run() {
 
     mcp::spawn(Arc::clone(&state));
     playlist::spawn(Arc::clone(&state));
+    // One request, on its own thread: never part of the time to a usable window.
+    state.spawn_update_check();
 
     // Startup markers: if the window never appears, these say which stage stalled.
     let window_stage = started;
@@ -954,6 +1092,8 @@ pub fn run() {
             select_output_device,
             set_exposed,
             set_voice,
+            open_release,
+            diagnostics,
             mixer_view,
             track_peaks,
             set_master_gain,
@@ -988,6 +1128,24 @@ pub fn run() {
 mod tests {
     use super::{AppState, BUFFER_FRAMES, WINDOWS_BUFFER_FRAMES, default_buffer_frames};
     use ambientweaver_audio::list_output_devices;
+
+    #[test]
+    fn the_diagnostics_panel_reads_the_real_environment() {
+        // Assembled from the same code the window calls, with nothing mocked: this is what the
+        // copy button puts on the clipboard.
+        let state = AppState::open();
+        let report = state.diagnostics();
+        println!("{}\n---\n{}", report.text, report.lines().len());
+        assert!(report.text.starts_with("ambientWeaver "), "{}", report.text);
+        assert!(report.text.contains("device "), "{}", report.text);
+        assert!(
+            report.text.contains("path        config="),
+            "{}",
+            report.text
+        );
+        // Six AMBIENTWEAVER_* settings are always listed, set or not.
+        assert_eq!(report.env.len(), 6, "{:?}", report.env);
+    }
 
     #[test]
     fn each_platform_gets_the_block_size_it_can_live_with() {

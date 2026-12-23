@@ -9,6 +9,14 @@ export const SYSTEM_DEFAULT = "";
 /** Event the backend sends whenever devices or the choice change. */
 export const OUTPUT_EVENT = "output-changed";
 
+/**
+ * Event the backend sends when the startup update check finds a newer release.
+ *
+ * It arrives by event rather than by poll because the check is a network round trip: it usually
+ * finishes a moment after the window has drawn, and failing it says nothing at all.
+ */
+export const UPDATE_EVENT = "update-available";
+
 export type OutputOption = {
   value: string;
   label: string;

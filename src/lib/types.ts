@@ -123,6 +123,32 @@ export type Microphone = {
   default: boolean;
 };
 
+/** The bug-report snapshot. Mirrors `src-tauri/src/diagnostics.rs::Diagnostics`. */
+export type Diagnostics = {
+  version: string;
+  os: string;
+  arch: string;
+  glibc: string | null;
+  device: string | null;
+  sample_rate: number | null;
+  channels: number | null;
+  buffer_frames: string | null;
+  stream_errors: number;
+  mcp: string;
+  env: { name: string; value: string }[];
+  paths: { name: string; value: string }[];
+  /** The same facts as text, assembled in Rust — what the panel shows and the copy button copies. */
+  text: string;
+};
+
+/** A newer release than this build. Mirrors `src-tauri/src/update.rs::UpdateInfo`. */
+export type UpdateInfo = {
+  /** The release's version without the `v`, e.g. `0.9.2`. */
+  version: string;
+  /** Its release page, for the link the badge opens. */
+  url: string;
+};
+
 export type AudioStatus = {
   /** The build, straight from the Rust crate version, so a bug report names one version. */
   version: string;
@@ -132,6 +158,8 @@ export type AudioStatus = {
   /** One sentence about the MCP listener: where it listens, or why it does not. */
   mcp: string;
   expose: ExposeStatus;
+  /** A newer release, or null — which covers "still checking", "up to date" and "check failed". */
+  update: UpdateInfo | null;
 };
 
 export type TrackView = {

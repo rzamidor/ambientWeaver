@@ -2157,6 +2157,10 @@ fn entry_hold(markers: &[MarkerSpec]) -> f32 {
         .sum()
 }
 
+/// One section's parameters: where it starts, how long it lasts, how strong it is, and the two
+/// edges that bring it in and out.
+type Section = (f32, f32, f32, f32, f32);
+
 /// How long a section's arrival and departure take, in seconds.
 ///
 /// A section node carries its own `fade_in_ms`/`fade_out_ms`; 0 means "the built-in edge", which is
@@ -2341,57 +2345,64 @@ impl Slot {
         }
     }
 
-    /// How much of the muffle filter to blend in at the current position: 0 outside the section,
-    /// ramping up and down over `MUFFLE_EDGE_S` so the filter never switches on with a click.
+    /// How much of a section is blended in at `position`: 0 outside it, ramping up over the arrival
+    /// edge and down over the departure one, so a filter never switches on with a click.
+    ///
+    /// The muffle and the thin section are the same shape — a span in the clip, an intensity and an
+    /// edge on each side — so they share one implementation: a fix to a band edge that landed on
+    /// only one of them is a difference you hear.
+    #[inline]
+    fn section_mix_at(&self, section: Section, position: f32) -> f32 {
+        let (start, len, amount, fade_in, fade_out) = section;
+        if start <= 0.0 || len <= 0.0 || amount <= 0.0 {
+            return 0.0;
+        }
+        let end = start + len;
+        if position < start || position >= end {
+            return 0.0;
+        }
+        let (rise, fall) = section_edges(len, fade_in, fade_out);
+        let rising = self.curve.shape(
+            ((position - start) / rise).clamp(0.0, 1.0),
+            self.curve_amount,
+        );
+        let falling = self
+            .curve
+            .shape(((end - position) / fall).clamp(0.0, 1.0), self.curve_amount);
+        rising.min(falling)
+    }
+
+    /// How much of the muffle filter to blend in at the current position.
     #[inline]
     fn muffle_mix_at(&self, position: f32) -> f32 {
-        if self.muffle_at_s <= 0.0 || self.muffle_len_s <= 0.0 || self.muffle_amount <= 0.0 {
-            return 0.0;
-        }
-        let start = self.muffle_at_s;
-        let end = start + self.muffle_len_s;
-        if position < start || position >= end {
-            return 0.0;
-        }
-        let (rise, fall) = section_edges(
-            self.muffle_len_s,
-            self.muffle_fade_in_s,
-            self.muffle_fade_out_s,
-        );
-        let rising = self.curve.shape(
-            ((position - start) / rise).clamp(0.0, 1.0),
-            self.curve_amount,
-        );
-        let falling = self
-            .curve
-            .shape(((end - position) / fall).clamp(0.0, 1.0), self.curve_amount);
-        rising.min(falling)
+        self.section_mix_at(
+            (
+                self.muffle_at_s,
+                self.muffle_len_s,
+                self.muffle_amount,
+                self.muffle_fade_in_s,
+                self.muffle_fade_out_s,
+            ),
+            position,
+        )
     }
 
-    /// How much of the thin filter to blend in at the current position (0 outside the section).
+    /// How much of the thin filter to blend in at the current position.
     #[inline]
     fn thin_mix_at(&self, position: f32) -> f32 {
-        if self.thin_at_s <= 0.0 || self.thin_len_s <= 0.0 || self.thin_amount <= 0.0 {
-            return 0.0;
-        }
-        let start = self.thin_at_s;
-        let end = start + self.thin_len_s;
-        if position < start || position >= end {
-            return 0.0;
-        }
-        let (rise, fall) =
-            section_edges(self.thin_len_s, self.thin_fade_in_s, self.thin_fade_out_s);
-        let rising = self.curve.shape(
-            ((position - start) / rise).clamp(0.0, 1.0),
-            self.curve_amount,
-        );
-        let falling = self
-            .curve
-            .shape(((end - position) / fall).clamp(0.0, 1.0), self.curve_amount);
-        rising.min(falling)
+        self.section_mix_at(
+            (
+                self.thin_at_s,
+                self.thin_len_s,
+                self.thin_amount,
+                self.thin_fade_in_s,
+                self.thin_fade_out_s,
+            ),
+            position,
+        )
     }
 
-    /// High-passes `channel` by subtracting a one-pole low-pass from the signal, so the thin
+    /// High-passes `channel` by subtracting the one-pole low-pass from the signal, so the thin
     /// filter is the muffle's mirror and costs the same state.
     #[inline]
     fn thinned(&mut self, channel: usize, input: f32) -> f32 {
@@ -2399,12 +2410,10 @@ impl Slot {
             return input;
         }
         let coefficient = self.thin_coeff;
-        let state = &mut self.thin_state[channel];
-        *state += coefficient * (input - *state);
-        input - *state
+        input - Self::one_pole(&mut self.thin_state, channel, coefficient, input)
     }
 
-    /// One-pole low-pass state for `channel`, advanced one sample.
+    /// One-pole low-pass at `channel`, advanced one sample.
     ///
     /// shortcut: only the first `MAX_FILTER_CHANNELS` channels are filtered; a device with more
     /// passes the rest through dry rather than allocating per-channel state in the callback.
@@ -2414,7 +2423,18 @@ impl Slot {
             return input;
         }
         let coefficient = self.muffle_coeff;
-        let state = &mut self.muffle_state[channel];
+        Self::one_pole(&mut self.muffle_state, channel, coefficient, input)
+    }
+
+    /// The filter both sections run on: `state += coeff * (input - state)`.
+    #[inline]
+    fn one_pole(
+        state: &mut [f32; MAX_FILTER_CHANNELS],
+        channel: usize,
+        coefficient: f32,
+        input: f32,
+    ) -> f32 {
+        let state = &mut state[channel];
         *state += coefficient * (input - *state);
         *state
     }
@@ -2962,7 +2982,10 @@ impl Mixer {
         }
         shared.store_master_meter((master_energy / frame_count).sqrt());
         if playing {
-            self.session_s += frame_count as f64 / self.device_rate;
+            // Frames, not interleaved samples: `frame_count` above is the meter normaliser, and
+            // multiplying the clock by the channel count made every scheduled node fire early on a
+            // stereo device (mono, which is what the tests render, hid it).
+            self.session_s += frames as f64 / self.device_rate;
         }
     }
 
@@ -4863,6 +4886,27 @@ mod tests {
             resumed > frozen + 0.2,
             "the playhead moved on from {frozen} to {resumed}"
         );
+    }
+
+    #[test]
+    fn the_session_clock_runs_at_wall_speed_whatever_the_channel_count() {
+        // Every scheduled node fires off this clock, and it is counted in the callback where one
+        // block is `frames * channels` interleaved samples. Mono is the case that hides a mistake
+        // here — multiplying by the channel count is a no-op at one channel — so all three are
+        // checked, and only one of them is what the tests used before.
+        for channels in [1usize, 2, 6] {
+            let mut harness = Harness::new(channels);
+            harness.load_dc(0, QUIET, RATE as usize * 6);
+            harness.shared.set_playing(true);
+            // 100 blocks of 480 frames at 48 kHz = 1.000 s of audio.
+            harness.render_blocks(100);
+            let wall = 100.0 * BLOCK as f64 / f64::from(RATE);
+            assert!(
+                (harness.mixer.session_s - wall).abs() < 0.01,
+                "the clock read {:.3} s after {wall:.3} s of audio with {channels} channels",
+                harness.mixer.session_s
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AudioStatus,
+  Diagnostics,
   ExposeStatus,
   FadeCurve,
   MarkerSpec,
@@ -70,6 +71,10 @@ export const api = {
    */
   setExposed: (kind: "output" | "microphone", on: boolean) =>
     invoke<ExposeStatus>("set_exposed", { kind, on }),
+  /** Everything a bug report needs, as one snapshot and one copy-ready string. */
+  diagnostics: () => invoke<Diagnostics>("diagnostics"),
+  /** Open a release page in the system browser. The backend checks the URL is ours. */
+  openRelease: (url: string) => invoke("open_release", { url }),
   /**
    * Choose the microphone played into the virtual microphone, or null to keep the mix alone.
    * Returns the new state.

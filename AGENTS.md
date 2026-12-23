@@ -33,7 +33,8 @@ Names, so nothing stale creeps back: product `ambientWeaver`, slug `ambientweave
   `src-tauri/src/mcp.rs` the agent side — `AppMixer`, the listener and its client cap;
   `src-tauri/src/output.rs` the output policy (pin / follow default / fall back) and its settings
   file; `src-tauri/src/playlist.rs` the worker that keeps a playlist fed; `src-tauri/src/expose.rs`
-  the virtual output/microphone modules; `main.rs` only calls `run()`.
+  the virtual output/microphone modules; `src-tauri/src/update.rs` the one-shot release check;
+  `src-tauri/src/diagnostics.rs` the bug-report snapshot; `main.rs` only calls `run()`.
 
 ## Engine contracts (do not break these)
 
@@ -336,6 +337,22 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   stale one would keep a microphone open that the user believes they left. Nothing is persisted —
   the modules die with the sound server, so the switches and the picker are session state. The voice
   has no fader: `module-loopback` has its own volume and the window does not touch it yet.
+- **A bug report is one string, assembled in Rust.** `diagnostics.rs` builds the report lines —
+  build, target, glibc (via `gnu_get_libc_version`, Linux/glibc only), device, stream errors, the MCP
+  sentence, the six `AMBIENTWEAVER_*` settings and the resolved config/socket paths — and
+  `into_report()` fills `text`, so the panel renders and the copy button copies the *same* string the
+  tests check. It opens no device, but its expose sentence comes from `pactl`, so the command is
+  `async` like every other one that waits on the sound server. The window calls it when the panel
+  is first opened, never on the 100 ms poll.
+- **The update check is one request, on its own thread, and never a promise.** `update::check` runs
+  once from `run()` and stores an `UpdateInfo` in `AppState`; `audio_status.update` carries it to the
+  window, which also listens for the `update-available` event because the answer usually lands after
+  the first paint. `parse_release`/`parse_version` are pure and tested (stable only, strictly newer,
+  unparsable tag = silence); the network half is allowed to fail silently — offline, rate limit and a
+  GitHub outage all mean "no badge", never a dialog, and nothing is retried or written to disk. The
+  badge calls `open_release`, which re-checks the URL starts with our own release-page prefix before
+  handing it to the platform opener: what comes back from the network does not get to choose what the
+  OS opens. Real download-and-install would be `tauri-plugin-updater` and a signing key — not this.
 - `AMBIENTWEAVER_BUFFER_FRAMES` sets the output block size, clamped 64…8192; `default_buffer_frames()`
   is **512 on Linux/macOS and 1024 on Windows** — WASAPI shared mode has a ~10 ms period of its own and
   usually a virtual cable on top, while on Linux the mix can run into a monitored voice path where our
@@ -405,7 +422,7 @@ window default to `decibel` — pass `--curve decibel` to hear what the app does
   `tests/labels.test.ts` scans the components and fails on the shape. **Every node kind is visible on the track**:
   sections (muffle, thin), ramps (duck's two, handover) and the volume/pause/start fades are drawn as
   bands from the resolved times, each kind gets its own marker line and grip row (`ROWS` in
-  `Waveform.svelte` — nine rows, `HEIGHT` is 80 to fit them — so no two kinds ever overlap), the grip
+  `Waveform.svelte` — ten rows, `HEIGHT` is 88 to fit them — so no two kinds ever overlap), the grip
   is a diamond with a contrasting ring so it reads as a handle over a busy waveform, and a `wait` is
   drawn both as the span it resolves to and as a line at its start — `Engine::view` publishes those
   spans as `TrackView::wait_spans` because waits may repeat and so cannot live in a single pair of
@@ -509,5 +526,5 @@ history (including the pre-rename `veil-*` crates) is deliberately not published
 gitignored and release binaries travel through GitHub Releases, never the repo.
 `.github/workflows/release.yml` only runs on a `v*` tag, so the tag push
 (`git push origin main v0.7.3`) is what builds the Linux bundles and the Windows zip/installers; the
-workflow tests and lints before it builds, and drafts — never publishes — a release.
+workflow tests and lints before it builds, and publishes — not drafts — a release.
 

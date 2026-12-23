@@ -129,7 +129,9 @@
       write(moveNode(track.markers, from, to));
       return;
     }
-    if (ms !== null) onPlace(track.markers[from].kind, ms);
+    // The chain can shrink under a held drag (a preset recall, an agent): nothing to place then.
+    const moved = track.markers[from];
+    if (moved && ms !== null) onPlace(moved.kind, ms);
   }
 
   /** Press a row's grip: drag it onto another rung, or onto the waveform. */
@@ -187,7 +189,9 @@
 
 {#if track.loaded && track.markers.length > 0}
   <div class="markers">
-    {#each track.markers as marker, index (marker.kind)}
+    <!-- No key: a lane may hold two `wait` nodes, and keying by kind is a duplicate key Svelte
+         throws on. Rows are positional — row 0 owns the time, the rest follow the rung above. -->
+    {#each track.markers as marker, index}
       {#if index > 0}
         <div class="link">
           <select

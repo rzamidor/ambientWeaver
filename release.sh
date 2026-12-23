@@ -46,6 +46,12 @@ if [ "$readme_version" != "$tauri_version" ]; then
 fi
 
 version="$tauri_version"
+# The collector clears `dist/<version>/` with `rm -rf`; an empty version would take the whole dist
+# folder — every earlier artifact — with it.
+[ -n "$version" ] || {
+  echo "release.sh: no version found to collect into" >&2
+  exit 1
+}
 
 # --- build -----------------------------------------------------------------------------------
 build() {

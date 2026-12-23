@@ -53,6 +53,20 @@
     slots,
   }: Props = $props();
 
+  /**
+   * Double-click on an empty lane opens the same picker the `📂 Load` menu does.
+   *
+   * The hint has promised this for a while; anyone who tried it found nothing. Deliberately narrow:
+   * only while the lane is empty, and never when the click landed on a control, so a double-click on
+   * a button in the header can never open two dialogs.
+   */
+  function onEmptyDoubleClick(event: MouseEvent): void {
+    if (track.loaded) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("button, input, select, a, summary, label")) return;
+    onPickFile(track.slot);
+  }
+
   async function run(action: () => Promise<unknown>) {
     try {
       await action();
@@ -280,6 +294,8 @@
 
 <section
   bind:this={laneEl}
+  aria-label={`lane ${track.slot + 1}`}
+  ondblclick={onEmptyDoubleClick}
   class="lane"
   class:empty={!track.loaded}
   class:silenced={track.silenced}
@@ -514,7 +530,7 @@
       {/if}
     </details>
   {:else if !track.loaded}
-    <p class="hint load-hint">nothing loaded — drop an audio file here, or use 📂 Load</p>
+    <p class="hint load-hint">nothing loaded — drop an audio file here, double-click, or use 📂 Load</p>
   {/if}
 </section>
 
